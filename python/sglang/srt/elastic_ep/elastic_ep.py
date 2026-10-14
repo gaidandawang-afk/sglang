@@ -1414,6 +1414,8 @@ def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
             next(gen)
         except StopIteration:
             break
+    # Ranks may finish expert rebalance far apart; wait to avoid new EP timeouts.
+    get_parallel().world_group.barrier()
     return True
 
 

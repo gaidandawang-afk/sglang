@@ -916,8 +916,8 @@ class PortArgs:
             # overflow.
             is_rust_server = envs.SGLANG_RUST_SERVER.get()
             NUM_DERIVED_PORTS = 6 if not is_rust_server else 6 + num_dp_ranks_of(cfg)
-            is_joiner = ep_joiner_of(resolving_view(server_args))
-            is_offset_joiner = ep_offset_joiner_of(resolving_view(server_args))
+            is_joiner = ep_joiner_of(cfg)
+            is_offset_joiner = ep_offset_joiner_of(cfg)
             # An offset-0 recover joiner takes node 0's ports, which it only connects to.
             reuses_primary_ports = is_joiner and not is_offset_joiner
             if is_offset_joiner:
