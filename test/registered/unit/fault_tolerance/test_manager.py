@@ -110,6 +110,7 @@ def test_protocol_and_state_contract(monkeypatch):
     assert manager.admission_error(0) is None
     assert "not active" in manager.admission_error(1)
     assert manager.status()[1]["engines"][1]["status"] == "dead"
+    manager.state.expected_dp_mask[1] = False
     assert (
         manager.observe_active_ranks(
             ActiveRanksOutput(status=[True, True, False, False])
@@ -129,6 +130,7 @@ def test_protocol_and_state_contract(monkeypatch):
     )
     assert update.status == [True, True, False, False]
     assert manager.status()[1]["engines"][1]["status"] == "healthy"
+    assert manager.state.expected_dp_ranks() == [0, 1]
 
     manager.add_elastic_workers(slot_offset=2, slot_count=1)
     assert manager.state.expected_dp_ranks() == [0, 1, 2]
@@ -138,14 +140,6 @@ def test_protocol_and_state_contract(monkeypatch):
     manager.add_elastic_workers(slot_offset=2, slot_count=1)
     assert manager.status()[1]["engines"][-1] == {"id": 2, "status": "dead"}
     assert manager._route_dp_mask == [True, True, False, False]
-
-    manager._finish_submitted_apply("request-1", None)
-    status = manager.status()[1]
-    assert status["last_ft_request_id"] == "request-1"
-    assert "ft_error" not in status
-    assert "last_ft_request_id" not in status["engines"][0]
-    manager._finish_submitted_apply("request-2", "failed")
-    assert manager.status()[1]["ft_error"] == "failed"
 
 
 @pytest.fixture
@@ -190,6 +184,7 @@ def test_async_apply_logs_busy_requests_without_changing_status(
         error = None
 
         async def recover(timeout):
+            manager.state.unhealthy_dp_ranks.clear()
             await release.wait()
             return error
 
@@ -206,16 +201,19 @@ def test_async_apply_logs_busy_requests_without_changing_status(
             assert accepted["request_id"] == request_id
 
         submit("A")
-        await asyncio.sleep(0)
         running = manager.status()[1]
         assert running["last_ft_request_id"] == "A"
         assert running["ft_state"] == "recovering"
+        assert "last_ft_request_id" not in running["engines"][0]
 
         for request_id in ("B", "C"):
             submit(request_id)
         await asyncio.sleep(0)
         manager._apply_retry.assert_awaited_once()
-        assert manager.status()[1] == running
+        assert not manager.state.cluster_paused
+        assert manager.admission_error(None) == "fault_tolerance_paused"
+        assert manager.status()[1]["last_ft_request_id"] == "A"
+        assert manager.status()[1]["ft_state"] == "recovering"
         for request_id in ("B", "C"):
             assert (
                 f"FT recovery request {request_id} rejected: another recovery A is in progress"
@@ -226,9 +224,11 @@ def test_async_apply_logs_busy_requests_without_changing_status(
         await asyncio.gather(*manager.asyncio_tasks)
         assert manager.status()[1]["last_ft_request_id"] == "A"
         assert "ft_state" not in manager.status()[1]
+        assert manager.admission_error(None) is None
 
         release.clear()
         error = "retry_failed"
+        manager.state.observe_rank_fault(0)
         submit("D")
         await asyncio.sleep(0)
         running = manager.status()[1]
@@ -277,7 +277,7 @@ def test_new_scheduler_faults_survive_apply_completion(ft_manager_with_four_dps)
         request = parse_apply_request(b'{"instruction":"retry","request_id":"retry-1"}')
         assert manager.submit(request)[0] == 202
         await asyncio.gather(*manager.asyncio_tasks)
-        assert manager.state.in_flight_request_id is None
+        assert not manager.recovery_in_progress
         assert manager.state.unhealthy_dp_ranks == {0, 2}
         assert manager.state.cluster_paused
         assert manager.admission_error(None) == "fault_tolerance_paused"
@@ -293,20 +293,29 @@ def test_scale_down_requires_paused_survivors_and_rejects_known_exit(
         b'{"request_id":"remove-3","instruction":"scale_down",'
         b'"params":{"removed_dp_ranks":[3]}}'
     )
-    manager.state.observe_rank_fault(0)
-    manager.state.observe_rank_fault(1)
-    asyncio.run(manager._run_submitted_apply(request))
-    assert manager.status()[1]["ft_error"] == "scale_down_requires_remaining_dp_paused"
 
-    manager.observe_dp_exit(FaultToleranceDPExitOutput(dp_rank=2))
-    asyncio.run(manager._run_submitted_apply(request))
-    assert (
-        manager.status()[1]["ft_error"]
-        == "scale_down_requires_remaining_processes_alive"
-    )
-    manager.send_to_scheduler.assert_not_awaited()
-    manager.state.strategy = "continue"
-    assert manager.submit(request)[0] == 400
+    async def run():
+        manager.bind_event_loop(asyncio.get_running_loop())
+        manager.state.observe_rank_fault(0)
+        manager.state.observe_rank_fault(1)
+        assert manager.submit(request)[0] == 202
+        await asyncio.gather(*manager.asyncio_tasks)
+        assert (
+            manager.status()[1]["ft_error"] == "scale_down_requires_remaining_dp_paused"
+        )
+
+        manager.observe_dp_exit(FaultToleranceDPExitOutput(dp_rank=2))
+        assert manager.submit(request)[0] == 202
+        await asyncio.gather(*manager.asyncio_tasks)
+        assert (
+            manager.status()[1]["ft_error"]
+            == "scale_down_requires_remaining_processes_alive"
+        )
+        manager.send_to_scheduler.assert_not_awaited()
+        manager.state.strategy = "continue"
+        assert manager.submit(request)[0] == 400
+
+    asyncio.run(run())
 
 
 def test_scale_down_waits_for_mask_acks_before_execution(ft_manager_with_four_dps):
@@ -354,7 +363,8 @@ def test_scale_down_waits_for_mask_acks_before_execution(ft_manager_with_four_dp
     async def run():
         manager.bind_event_loop(asyncio.get_running_loop())
         manager.send_to_scheduler.side_effect = send
-        await manager._run_submitted_apply(first)
+        assert manager.submit(first)[0] == 202
+        await asyncio.gather(*manager.asyncio_tasks)
         assert len(sent) == 1
         assert sent[0].command == "scale_down_prepare"
         assert sent[0].target_ranks == [0, 1, 2]
@@ -363,7 +373,8 @@ def test_scale_down_waits_for_mask_acks_before_execution(ft_manager_with_four_dp
         assert manager.state.cluster_paused
         assert manager.state.expected_dp_ranks() == [0, 1, 2, 3]
 
-        await manager._run_submitted_apply(second)
+        assert manager.submit(second)[0] == 202
+        await asyncio.gather(*manager.asyncio_tasks)
         _, prepare, execute, route = sent
         assert prepare.command == "scale_down_prepare"
         assert prepare.target_ranks == execute.target_ranks == [0, 1]

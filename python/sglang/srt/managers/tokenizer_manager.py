@@ -2736,8 +2736,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
         if self.fault_tolerance is not None:
-            state = self.fault_tolerance.state
-            if state.cluster_paused or state.in_flight_request_id is not None:
+            if (
+                self.fault_tolerance.state.cluster_paused
+                or self.fault_tolerance.recovery_in_progress
+            ):
                 raise fastapi.HTTPException(
                     status_code=409, detail="Fault tolerance recovery is required."
                 )

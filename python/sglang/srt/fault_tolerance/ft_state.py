@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from sglang.srt.elastic_ep.topology import physical_ep_size_to_dp_size
 
@@ -31,7 +31,6 @@ class FaultToleranceState:
         self.unreachable_dp_mask = [False] * max_dp_size
         self.exited_dp_ranks: set[int] = set()
         self.unhealthy_dp_ranks: set[int] = set()
-        self.in_flight_request_id: Optional[str] = None
 
     @property
     def cluster_paused(self) -> bool:
@@ -74,13 +73,6 @@ class FaultToleranceState:
         return bool(
             self.unhealthy_dp_ranks
             or self.exited_dp_ranks.intersection(self.expected_dp_ranks())
-        )
-
-    def is_global_admission_blocked(self, route_dp_mask: List[bool]) -> bool:
-        return (
-            not any(route_dp_mask)
-            or self.in_flight_request_id is not None
-            or self.cluster_paused
         )
 
     def observe_rank_fault(self, rank: int) -> None:

@@ -60,10 +60,9 @@ class FaultToleranceManager:
             attn_replica_size=server_args.attn_tp_size * server_args.attn_cp_size,
         )
         self.event_loop = None
-        self.asyncio_tasks = None
+        self.asyncio_tasks: set[asyncio.Task] = set()
         self._pending_commands: Dict[str, PendingFTCommand] = {}
         self._pending_active_rank_updates: Dict[str, asyncio.Future] = {}
-        self._recovered_dp_ranks: set[int] = set()
         self._watchdog_heartbeats: dict[int, tuple[float, list[int]]] = {}
         self._route_dp_mask = self.state.expected_dp_mask.copy()
         self._last_ft_request_id: Optional[str] = None
@@ -77,7 +76,10 @@ class FaultToleranceManager:
                 "fault tolerance manager is already bound to an event loop"
             )
         self.event_loop = loop
-        self.asyncio_tasks = set()
+
+    @property
+    def recovery_in_progress(self) -> bool:
+        return any(not task.done() for task in self.asyncio_tasks)
 
     def init_request_dispatcher(self) -> TypeBasedDispatcher:
         return TypeBasedDispatcher(
@@ -101,12 +103,11 @@ class FaultToleranceManager:
                 for rank in dp_ranks:
                     mask[rank] = True
         body = self.state.status_response()
-        if self.state.in_flight_request_id is not None:
-            body["last_ft_request_id"] = self.state.in_flight_request_id
-            body["ft_state"] = "recovering"
-        elif self._last_ft_request_id is not None:
+        if self._last_ft_request_id is not None:
             body["last_ft_request_id"] = self._last_ft_request_id
-            if self._ft_error is not None:
+            if self.recovery_in_progress:
+                body["ft_state"] = "recovering"
+            elif self._ft_error is not None:
                 body["ft_state"] = "failed"
                 body["ft_error"] = self._ft_error
         return 200, body
@@ -130,47 +131,41 @@ class FaultToleranceManager:
                 return 400, {
                     "message": "'removed_dp_ranks' contains a rank out of range."
                 }
-        self._create_task(self._run_submitted_apply(request))
+        if self.recovery_in_progress:
+            self.event_loop.call_soon(
+                logger.warning,
+                "FT recovery request %s rejected: another recovery %s is in progress",
+                request.request_id,
+                self._last_ft_request_id,
+            )
+        else:
+            self._create_task(self._run_submitted_apply(request))
+            self._last_ft_request_id = request.request_id
+            self._ft_error = None
         return 202, {
             "message": FT_REQUEST_ACCEPTED_MESSAGE,
             "request_id": request.request_id,
         }
 
     async def _run_submitted_apply(self, request: FaultToleranceApplyRequest) -> None:
-        request_id = request.request_id
-        if self.state.in_flight_request_id is not None:
-            logger.warning(
-                "FT recovery request %s rejected: another recovery %s is in progress",
-                request_id,
-                self.state.in_flight_request_id,
-            )
-            return
-        self.state.in_flight_request_id = request_id
         timeout = get_exec().features.fault_tolerance_timeout
 
         if not self.state.has_unresolved_expected_dp_fault():
-            self._finish_submitted_apply(
-                request.request_id,
-                f"{request.instruction}_requires_unresolved_expected_dp_fault",
+            self._ft_error = (
+                f"{request.instruction}_requires_unresolved_expected_dp_fault"
             )
             return
 
         if request.instruction == FT_OPERATION_RETRY:
-            error = await self._apply_retry(timeout)
+            self._ft_error = await self._apply_retry(timeout)
         elif request.instruction == FT_OPERATION_SCALE_DOWN:
-            error = await self._apply_scale_down(
+            self._ft_error = await self._apply_scale_down(
                 request.params.removed_dp_ranks, timeout
             )
 
-        self._finish_submitted_apply(request.request_id, error)
         update = self._update_route_after_observation()
         if update is not None:
             await self.send_to_scheduler(update)
-
-    def _finish_submitted_apply(self, request_id: str, error: Optional[str]) -> None:
-        self._last_ft_request_id = request_id
-        self._ft_error = error
-        self.state.in_flight_request_id = None
 
     async def _apply_retry(self, timeout: int) -> Optional[str]:
         st = self.state
@@ -238,7 +233,11 @@ class FaultToleranceManager:
     def admission_error(self, routed_dp_rank: Optional[int]) -> Optional[str]:
         if routed_dp_rank is not None and not self._route_dp_mask[routed_dp_rank]:
             return f"routed_dp_rank={routed_dp_rank} is not active"
-        if self.state.is_global_admission_blocked(self._route_dp_mask):
+        if (
+            self.recovery_in_progress
+            or self.state.cluster_paused
+            or not any(self._route_dp_mask)
+        ):
             return "fault_tolerance_paused"
         return None
 
@@ -253,13 +252,6 @@ class FaultToleranceManager:
 
     def _update_route_after_observation(self) -> Optional[ActiveRanksOutput]:
         st = self.state
-        if st.in_flight_request_id is None:
-            for dp_rank in self._recovered_dp_ranks:
-                if st.runtime_active_dp_mask[dp_rank]:
-                    st.exited_dp_ranks.discard(dp_rank)
-                    st.expected_dp_mask[dp_rank] = True
-            self._recovered_dp_ranks.clear()
-
         return self._route_dp_update(
             [
                 expected
@@ -274,17 +266,19 @@ class FaultToleranceManager:
     ) -> Optional[ActiveRanksOutput]:
         st = self.state
         st.runtime_active_dp_mask = list(ranks.status)
-        for rank in ranks.recovered_ep_ranks or ():
-            dp_rank = rank // st.global_ranks_per_dp
-            if dp_rank < st.dp_size and ranks.status[dp_rank]:
-                self._recovered_dp_ranks.add(dp_rank)
+        # The orchestrator serializes native rejoin with FT operations.
+        if not self.recovery_in_progress:
+            for rank in ranks.recovered_ep_ranks or ():
+                dp_rank = rank // st.global_ranks_per_dp
+                if dp_rank < st.dp_size and ranks.status[dp_rank]:
+                    st.exited_dp_ranks.discard(dp_rank)
+                    st.expected_dp_mask[dp_rank] = True
         return self._update_route_after_observation()
 
     def observe_dp_exit(
         self, event: FaultToleranceDPExitOutput
     ) -> Optional[ActiveRanksOutput]:
         self.state.exited_dp_ranks.add(event.dp_rank)
-        self._recovered_dp_ranks.discard(event.dp_rank)
         return self._update_route_after_observation()
 
     def handle_command_output(self, output: FaultToleranceCommandReqOutput) -> None:
