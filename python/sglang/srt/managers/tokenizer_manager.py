@@ -57,7 +57,6 @@ import uvloop
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
-
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -111,6 +110,7 @@ from sglang.srt.managers.io_struct import (
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
+    FaultToleranceDPExitOutput,
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
@@ -118,7 +118,6 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
-    ProcessActiveRanksOutput,
     RequestOutputStats,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
@@ -932,8 +931,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Scheduler commands reuse the primary DPC and its scheduler connections.
         # Per-node DPC control only stops locally owned scheduler processes.
         self.fault_tolerance = FaultToleranceManager(
-            server_args=get_parallel(),
-            zmq_context=self._zmq_context,
             send_to_scheduler=self._async_dispatch_to_scheduler,
         )
 
@@ -1108,7 +1105,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Same skip-detokenizer forwarding case as above.
                 (ConfigureLoggingReq, lambda x: None),
                 (ActiveRanksOutput, self.update_active_ranks),
-                (ProcessActiveRanksOutput, self.update_process_active_ranks),
+                (FaultToleranceDPExitOutput, self.update_ft_dp_exit),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
             ]
@@ -2337,7 +2334,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Check an explicit DP pin against the width that is live right now."""
         if not isinstance(obj, GenerateReqInput) or obj.routed_dp_rank is None:
             return
-        num_dp_ranks = self.elastic_worker_count
+        num_dp_ranks = (
+            self.fault_tolerance.state.dp_size
+            if self.fault_tolerance is not None
+            else self.elastic_worker_count
+        )
         if num_dp_ranks <= 1 and obj.routed_dp_rank == 0:
             logger.debug(
                 f"routed_dp_rank={obj.routed_dp_rank} is ignored because num_dp_ranks={num_dp_ranks}"
@@ -2971,6 +2972,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        if self.fault_tolerance is not None:
+            if (
+                self.fault_tolerance.state.cluster_paused
+                or self.fault_tolerance.recovery_in_progress
+            ):
+                raise fastapi.HTTPException(
+                    status_code=409, detail="Fault tolerance recovery is required."
+                )
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
             return
@@ -4414,6 +4423,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
+        if self.fault_tolerance is not None and msg.slot_count:
+            self.fault_tolerance.observe_elastic_scale(msg)
         self._dispatch_to_scheduler(msg)
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
@@ -4649,9 +4660,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             scale_phase=responses[0].scale_phase,
         )
 
-    def update_process_active_ranks(self, ranks: ProcessActiveRanksOutput):
+    def update_ft_dp_exit(self, event: FaultToleranceDPExitOutput):
         if self.fault_tolerance is not None:
-            active_ranks = self.fault_tolerance.observe_process_active_ranks(ranks)
+            active_ranks = self.fault_tolerance.observe_dp_exit(event)
             if active_ranks is not None:
                 self._dispatch_to_scheduler(active_ranks)
 

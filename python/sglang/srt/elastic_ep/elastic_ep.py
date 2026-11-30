@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, 
 
 import msgspec
 import torch
-
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.utils import get_global_tcp_store
 from sglang.srt.runtime_context import (
@@ -1414,8 +1413,9 @@ def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
             next(gen)
         except StopIteration:
             break
-    # Ranks may finish expert rebalance far apart; wait to avoid new EP timeouts.
-    get_parallel().world_group.barrier()
+    if not elastic_ep_state.has_scaled:
+        # Post-scale EPLB already synchronizes each chunk over the live cohort.
+        get_parallel().world_group.barrier()
     return True
 
 

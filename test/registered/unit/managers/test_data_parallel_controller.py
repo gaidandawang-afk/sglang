@@ -168,6 +168,36 @@ class TestJoinerWorkerPortAdmission(CustomTestCase):
                 launch.assert_not_called()
 
 
+class TestPrimaryDpAttentionAddress(CustomTestCase):
+    def test_joiner_uses_the_same_tokenizer_port_as_primary(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.data_parallel_controller import (
+            _primary_dp_attention_address,
+        )
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.server_args import PortArgs, ServerArgs
+
+        for dist_init_port, tokenizer_port in ((25000, 25001), (65530, 65523)):
+            dist_init_addr = f"127.0.0.1:{dist_init_port}"
+            with (
+                self.subTest(dist_init_port=dist_init_port),
+                envs.SGLANG_RUST_SERVER.override(False),
+                patch("sglang.srt.server_args.wait_port_available"),
+                get_context().override_server_args(dist_init_addr=dist_init_addr),
+            ):
+                primary = ServerArgs(
+                    model_path="dummy",
+                    dist_init_addr=dist_init_addr,
+                    attn_dp_size=2,
+                )
+                primary_ports = PortArgs.init_new(primary)
+                joiner_address = _primary_dp_attention_address()
+                self.assertEqual(joiner_address.port, tokenizer_port)
+                self.assertEqual(
+                    joiner_address.to_tcp(), primary_ports.tokenizer_ipc_name
+                )
+
+
 class TestRayAttentionDpPortArgs(CustomTestCase):
     def test_scheduler_actors_share_the_launcher_instance_id(self):
         """Under DP attention every scheduler actor derives its own PortArgs but must

@@ -1,12 +1,13 @@
 import sys
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, call, create_autospec
 
 import pytest
 
 from sglang.srt.managers import scheduler_ft_mixin as ft
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -14,33 +15,34 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 @pytest.fixture
 def scheduler(monkeypatch):
-    parallel = SimpleNamespace(
-        dp_rank=0,
-        attn_tp_rank=0,
-        attn_cp_rank=0,
-    )
-    features = SimpleNamespace(
-        enable_fault_tolerance=True,
-        fault_tolerance_on_error_strategy="pause",
-        fault_tolerance_pause_timeout=30,
-    )
-    monkeypatch.setattr(ft, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(ft, "get_exec", lambda: SimpleNamespace(features=features))
-    monkeypatch.setattr(
-        ft, "is_fault_tolerance_enabled", lambda: features.enable_fault_tolerance
-    )
     monkeypatch.setattr(ft.time, "monotonic", lambda: 100.0)
     scheduler = ft.SchedulerFaultToleranceMixin()
     scheduler.init_fault_tolerance()
     scheduler.pause_state = PauseState()
     scheduler.ipc_channels = SimpleNamespace(send_to_tokenizer=Mock())
-    scheduler.tp_worker = SimpleNamespace(model_runner=Mock())
+    runner = Mock()
+    runner.shrink_elastic_ep_after_rank_loss.return_value = None
+    scheduler.tp_worker = SimpleNamespace(model_runner=runner)
+    monkeypatch.setattr(
+        ft, "maybe_rebalance_after_rank_fault", runner.rebalance_after_rank_fault
+    )
     scheduler.cur_batch_for_debug = None
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(reqs=[])
     scheduler.chunked_req = None
     scheduler.tree_cache = object()
-    return scheduler
+    with (
+        get_context().override_server_args(
+            tp_size=2,
+            enable_fault_tolerance=True,
+            fault_tolerance_on_error_strategy="pause",
+            fault_tolerance_pause_timeout=30,
+        ),
+        get_parallel().override(
+            dp_rank=0, launch_world_rank=0, attn_tp_rank=0, attn_cp_rank=0
+        ),
+    ):
+        yield scheduler
 
 
 def test_normal_exit_does_not_restart(scheduler):
@@ -51,8 +53,7 @@ def test_normal_exit_does_not_restart(scheduler):
 
 
 @pytest.mark.parametrize("strategy", ["pause", "continue"])
-def test_fault_reenters_loop_with_expected_state(scheduler, monkeypatch, strategy):
-    ft.get_exec().features.fault_tolerance_on_error_strategy = strategy
+def test_fault_reenters_loop_with_expected_state(scheduler, strategy):
     queue = deque([(SimpleNamespace(reqs=[]), None)])
     scheduler.result_queue = queue
     calls = []
@@ -69,7 +70,8 @@ def test_fault_reenters_loop_with_expected_state(scheduler, monkeypatch, strateg
             assert current._ft_result_queue is None
             assert not queue
 
-    scheduler._run_event_loop_fault_tolerance(dispatch)
+    with get_exec().features.override(fault_tolerance_on_error_strategy=strategy):
+        scheduler._run_event_loop_fault_tolerance(dispatch)
     assert calls == [scheduler, scheduler]
     report = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args.args[0]
     assert (report.rank, report.message) == (0, "forward failed")
@@ -137,22 +139,55 @@ def test_inflight_requests_are_aborted_and_released_once(scheduler, monkeypatch)
 def test_recovery_command_resumes_and_only_leader_acks(
     scheduler, command, mask, attn_tp_rank
 ):
-    ft.get_parallel().attn_tp_rank = attn_tp_rank
-    scheduler.pause_state.pause()
-    scheduler._ft_pause_deadline = 130.0
-    req = ft.FaultToleranceCommandReqInput(
-        request_id="recover-1", command=command, target_ranks=[0], active_mask=mask
-    )
-    result = scheduler.handle_fault_tolerance_command(req)
-    scheduler.tp_worker.model_runner.update_fault_tolerance_active_ranks.assert_called_once_with(
-        mask
-    )
-    assert not scheduler.pause_state.paused
-    assert scheduler._ft_pause_deadline is None
-    if attn_tp_rank == 0:
-        assert (result.request_id, result.rank) == ("recover-1", 0)
-    else:
-        assert result is None
+    with get_parallel().override(
+        launch_world_rank=attn_tp_rank, attn_tp_rank=attn_tp_rank
+    ):
+        scheduler.pause_state.pause()
+        scheduler._ft_pause_deadline = 130.0
+        runner = scheduler.tp_worker.model_runner
+        if command == "scale_down":
+            prepare = ft.FaultToleranceCommandReqInput(
+                request_id="recover-1",
+                command="scale_down_prepare",
+                target_ranks=[0],
+                active_mask=mask,
+            )
+            ready = scheduler.handle_fault_tolerance_command(prepare)
+            runner.rebalance_after_rank_fault.assert_not_called()
+            runner.shrink_elastic_ep_after_rank_loss.assert_not_called()
+            assert scheduler.pause_state.paused
+            assert scheduler._ft_pause_deadline == 130.0
+            if attn_tp_rank == 0:
+                assert (ready.request_id, ready.command) == (
+                    "recover-1",
+                    "scale_down_prepare",
+                )
+            else:
+                assert ready is None
+        req = ft.FaultToleranceCommandReqInput(
+            request_id="recover-1", command=command, target_ranks=[0]
+        )
+        result = scheduler.handle_fault_tolerance_command(req)
+        runner.update_fault_tolerance_active_ranks.assert_called_once_with(mask)
+        expected_calls = [call.update_fault_tolerance_active_ranks(mask)]
+        if command == "scale_down":
+            expected_calls.extend(
+                [
+                    call.rebalance_after_rank_fault(eplb_manager=runner.eplb_manager),
+                    call.shrink_elastic_ep_after_rank_loss(),
+                ]
+            )
+        assert runner.mock_calls == expected_calls
+        assert not scheduler.pause_state.paused
+        assert scheduler._ft_pause_deadline is None
+        if attn_tp_rank == 0:
+            assert (result.request_id, result.command, result.rank) == (
+                "recover-1",
+                command,
+                0,
+            )
+        else:
+            assert result is None
 
 
 def test_command_for_another_rank_does_nothing(scheduler):
@@ -161,6 +196,78 @@ def test_command_for_another_rank_does_nothing(scheduler):
     )
     assert scheduler.handle_fault_tolerance_command(req) is None
     scheduler.tp_worker.model_runner.update_fault_tolerance_active_ranks.assert_not_called()
+
+
+def test_joiner_acks_its_global_dp_slot(scheduler):
+    req = ft.FaultToleranceCommandReqInput(
+        request_id="retry-joiner", command="retry", target_ranks=[2]
+    )
+    with get_parallel().override(launch_world_rank=4):
+        result = scheduler.handle_fault_tolerance_command(req)
+    assert (result.request_id, result.rank) == ("retry-joiner", 2)
+
+
+def test_scale_down_reports_shorter_world_before_ack(scheduler):
+    scheduler.pause_state.pause()
+    scheduler.tp_worker.model_runner.shrink_elastic_ep_after_rank_loss.return_value = 2
+    prepare = ft.FaultToleranceCommandReqInput(
+        request_id="scale-down",
+        command="scale_down_prepare",
+        target_ranks=[0, 1],
+        active_mask=[True, True, False],
+    )
+    scheduler.handle_fault_tolerance_command(prepare)
+    req = ft.FaultToleranceCommandReqInput(
+        request_id="scale-down", command="scale_down", target_ranks=[0, 1]
+    )
+    result = scheduler.handle_fault_tolerance_command(req)
+    report = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args.args[0]
+    assert (report.success, report.effective_ep_size, report.slot_count) == (True, 2, 0)
+    assert report.direction == "shrink"
+    assert (result.request_id, result.rank) == ("scale-down", 0)
+
+
+def test_scale_down_next_prepare_overwrites_active_mask(scheduler):
+    runner = scheduler.tp_worker.model_runner
+    first = ft.FaultToleranceCommandReqInput(
+        request_id="first",
+        command="scale_down_prepare",
+        target_ranks=[0],
+        active_mask=[True, True, False],
+    )
+    assert scheduler.handle_fault_tolerance_command(first) is None
+    runner.update_fault_tolerance_active_ranks.assert_not_called()
+
+    scheduler.pause_state.pause()
+    scheduler.handle_fault_tolerance_command(first)
+    second = ft.FaultToleranceCommandReqInput(
+        request_id="second",
+        command="scale_down_prepare",
+        target_ranks=[0],
+        active_mask=[True, False, False],
+    )
+    scheduler.handle_fault_tolerance_command(second)
+    assert [
+        call.args[0]
+        for call in runner.update_fault_tolerance_active_ranks.call_args_list
+    ] == [
+        first.active_mask,
+        second.active_mask,
+    ]
+
+    assert scheduler.pause_state.paused
+    runner.rebalance_after_rank_fault.assert_not_called()
+    runner.shrink_elastic_ep_after_rank_loss.assert_not_called()
+    execute_second = ft.FaultToleranceCommandReqInput(
+        request_id="second", command="scale_down", target_ranks=[0]
+    )
+    result = scheduler.handle_fault_tolerance_command(execute_second)
+    assert (result.request_id, result.command) == ("second", "scale_down")
+    runner.rebalance_after_rank_fault.assert_called_once_with(
+        eplb_manager=runner.eplb_manager
+    )
+    runner.shrink_elastic_ep_after_rank_loss.assert_called_once_with()
+    assert not scheduler.pause_state.paused
 
 
 def test_pause_timeout_notifies_once(scheduler, monkeypatch):

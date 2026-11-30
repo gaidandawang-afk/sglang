@@ -29,7 +29,6 @@ from multiprocessing.connection import Connection, wait
 import psutil
 import setproctitle
 import zmq
-
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -49,7 +48,6 @@ from sglang.srt.managers.io_struct import (
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
     FaultToleranceCommandReqInput,
-    ProcessActiveRanksOutput,
     ProfileReq,
     RouteUpdateAckOutput,
     ScaleElasticEPReqInput,
@@ -168,6 +166,16 @@ class DPBudget:
         return target_rank
 
 
+def _primary_dp_attention_address() -> NetworkAddress:
+    parallel = get_parallel()
+    dist_addr = NetworkAddress.parse(parallel.dist_init_addr)
+    num_derived_ports = (
+        6 + parallel.num_dp_ranks if envs.SGLANG_RUST_SERVER.get() else 6
+    )
+    port = PortArgs.dp_attention_port_base(dist_addr.port, num_derived_ports)
+    return NetworkAddress(dist_addr.host, port)
+
+
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
@@ -198,22 +206,9 @@ class DataParallelController:
             )
         if get_parallel().node_rank == 0 or is_fault_tolerance_enabled():
             ft_tokenizer_endpoint = port_args.tokenizer_ipc_name
-            if is_fault_tolerance_enabled() and get_exec().moe.ep_join_mode == "recover":
-                # Recover uses private ports, but FT reports go to the primary.
-                primary_addr = NetworkAddress.parse(get_parallel().dist_init_addr)
-                num_derived_ports = (
-                    6 + get_parallel().num_dp_ranks
-                    if envs.SGLANG_RUST_SERVER.get()
-                    else 6
-                )
-                primary_port = (
-                    primary_addr.port - num_derived_ports - 1
-                    if primary_addr.port + num_derived_ports > 65535
-                    else primary_addr.port + 1
-                )
-                ft_tokenizer_endpoint = NetworkAddress(
-                    primary_addr.host, primary_port
-                ).to_tcp()
+            if is_fault_tolerance_enabled() and get_exec().moe.is_ep_joiner:
+                # Joiners use private ports, but FT reports go to the primary.
+                ft_tokenizer_endpoint = _primary_dp_attention_address().to_tcp()
             self.send_to_tokenizer = get_zmq_socket(
                 self.context, zmq.PUSH, ft_tokenizer_endpoint, False
             )
@@ -298,15 +293,13 @@ class DataParallelController:
             self._scheduler_watchdog = DPCFaultToleranceWatchdog(
                 context=self.context,
                 tokenizer_endpoint=ft_tokenizer_endpoint,
-                node_rank=get_parallel().node_rank,
+                # Global scheduler slots distinguish elastic joiners that reuse
+                # a launch-local node_rank.
+                first_global_rank=min(self.scheduler_process_global_ranks),
                 processes=self.scheduler_procs,
                 process_dp_ranks=self.scheduler_process_dp_ranks,
-                process_global_ranks=self.scheduler_process_global_ranks,
             )
             self._scheduler_watchdog.start()
-            sock_send(self.send_to_tokenizer, self._scheduler_watchdog.heartbeat())
-            if get_exec().moe.ep_join_mode == "recover":
-                self._report_process_active_ranks(active=True)
 
         self.init_dispatcher()
 
@@ -351,15 +344,6 @@ class DataParallelController:
 
     def send_fault_tolerance_command(self, obj: FaultToleranceCommandReqInput):
         self.send_to_target_workers(obj, obj.target_ranks)
-
-    def _report_process_active_ranks(self, *, active: bool) -> None:
-        sock_send(
-            self.send_to_tokenizer,
-            ProcessActiveRanksOutput(
-                ranks=sorted(self.scheduler_process_global_ranks),
-                active=active,
-            ),
-        )
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         if len(ranks.status) != self.max_dp_size:
@@ -856,15 +840,11 @@ class DataParallelController:
                         server_args, dp_rank, worker_ports
                     )
                     if get_exec().moe.is_ep_offset_joiner:
-                        primary_addr = NetworkAddress.parse(
-                            get_parallel().dist_init_addr
-                        )
-                        primary_port_base = primary_addr.port + 1
-                        rank_port_args.tokenizer_ipc_name = NetworkAddress(
-                            primary_addr.host, primary_port_base
-                        ).to_tcp()
+                        # Joiner outputs return through the primary tokenizer.
+                        primary_addr = _primary_dp_attention_address()
+                        rank_port_args.tokenizer_ipc_name = primary_addr.to_tcp()
                         rank_port_args.detokenizer_ipc_name = NetworkAddress(
-                            primary_addr.host, primary_port_base + 1
+                            primary_addr.host, primary_addr.port + 1
                         ).to_tcp()
                     # Data parallelism reuses the tensor parallelism group,
                     # so all dp ranks should use the same nccl port.
@@ -925,15 +905,8 @@ class DataParallelController:
                             proc.start()
                         self.scheduler_procs.append(proc)
                 if is_fault_tolerance_enabled():
-                    self.scheduler_process_dp_ranks.append(dp_rank)
-                    rank_offset = (
-                        get_parallel().ep_join_rank_offset
-                        if get_exec().moe.is_ep_scale_joiner
-                        else 0
-                    )
-                    self.scheduler_process_global_ranks.append(
-                        rank_offset + get_parallel().tp_size * pp_rank + tp_rank
-                    )
+                    self.scheduler_process_dp_ranks.append(display_dp_rank)
+                    self.scheduler_process_global_ranks.append(display_tp_rank)
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading
