@@ -592,7 +592,9 @@ class TestDPAttentionAbortRoute(CustomTestCase):
         ctl.send_to_all_workers(abort)
 
         for worker in ctl.workers:
-            worker.send_pyobj.assert_called_once_with(abort, flags=zmq.NOBLOCK)
+            worker.send_pyobj.assert_called_once()
+            self.assertEqual(worker.send_pyobj.call_args.args, (abort,))
+            self.assertEqual(worker.send_pyobj.call_args.kwargs["flags"], zmq.NOBLOCK)
 
     def test_abort_is_applied_after_its_request_on_the_owner_rank(self):
         """An accepted abort for a request on DP rank 1 must reach rank 1 after the
