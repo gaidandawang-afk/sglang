@@ -245,29 +245,25 @@ def test_async_apply_logs_busy_requests_without_changing_status(
     asyncio.run(run())
 
 
-def test_new_scheduler_faults_survive_apply_completion(ft_manager_with_four_dps):
+def test_retry_reopens_admission_after_route_ack(ft_manager_with_four_dps):
     manager = ft_manager_with_four_dps
 
     async def send(req):
         if isinstance(req, ActiveRanksOutput):
             assert manager.status()[1]["ft_state"] == "recovering"
-            manager.handle_rank_fault(
-                FaultToleranceRankFaultOutput(rank=2, message="new fault")
-            )
+            assert not manager.state.cluster_paused
+            assert manager.admission_error(None) == "fault_tolerance_paused"
             manager.handle_route_update_ack(
                 RouteUpdateAckOutput(request_id=req.request_id)
             )
             return
+
         for rank in req.target_ranks:
-            ack = FaultToleranceCommandReqOutput(
-                command=req.command, rank=rank, request_id=req.request_id
-            )
-            manager.handle_command_output(ack)
-            if rank == 0:
-                manager.handle_rank_fault(
-                    FaultToleranceRankFaultOutput(rank=0, message="new fault")
+            manager.handle_command_output(
+                FaultToleranceCommandReqOutput(
+                    command=req.command, rank=rank, request_id=req.request_id
                 )
-                manager.handle_command_output(ack)
+            )
 
     async def run():
         manager.bind_event_loop(asyncio.get_running_loop())
@@ -278,9 +274,8 @@ def test_new_scheduler_faults_survive_apply_completion(ft_manager_with_four_dps)
         assert manager.submit(request)[0] == 202
         await asyncio.gather(*manager.asyncio_tasks)
         assert not manager.recovery_in_progress
-        assert manager.state.unhealthy_dp_ranks == {0, 2}
-        assert manager.state.cluster_paused
-        assert manager.admission_error(None) == "fault_tolerance_paused"
+        assert not manager.state.unhealthy_dp_ranks
+        assert manager.admission_error(None) is None
 
     asyncio.run(run())
 

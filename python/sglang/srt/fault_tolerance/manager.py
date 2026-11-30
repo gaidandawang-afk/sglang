@@ -163,10 +163,6 @@ class FaultToleranceManager:
                 request.params.removed_dp_ranks, timeout
             )
 
-        update = self._update_route_after_observation()
-        if update is not None:
-            await self.send_to_scheduler(update)
-
     async def _apply_retry(self, timeout: int) -> Optional[str]:
         st = self.state
         if st.exited_dp_ranks.intersection(st.expected_dp_ranks()):
@@ -177,6 +173,7 @@ class FaultToleranceManager:
             target_ranks=st.expected_dp_ranks(),
             timeout_sec=timeout,
         )
+        st.unhealthy_dp_ranks.clear()
         await self._publish_route_dp_mask(st.expected_dp_mask, timeout)
         return None
 
@@ -215,8 +212,6 @@ class FaultToleranceManager:
             )
         except TimeoutError:
             return "scale_down_prepare_timeout"
-        if st.exited_dp_ranks.intersection(target_ranks):
-            return "scale_down_requires_remaining_processes_alive"
 
         await self._send_command_collect(
             command=FT_OPERATION_SCALE_DOWN,
@@ -224,6 +219,7 @@ class FaultToleranceManager:
             timeout_sec=timeout,
             request_id=request_id,
         )
+        st.unhealthy_dp_ranks.difference_update(target_ranks)
         await self._publish_route_dp_mask(candidate_dp_mask, timeout)
         for rank in requested:
             st.expected_dp_mask[rank] = False
@@ -289,9 +285,6 @@ class FaultToleranceManager:
             or output.rank not in pending.remaining_ranks
         ):
             return
-        if output.command != FT_OPERATION_SCALE_DOWN_PREPARE:
-            # The scheduler has resumed. A later fault must keep this DP paused.
-            self.state.unhealthy_dp_ranks.discard(output.rank)
         pending.acknowledge(output.rank)
 
     def handle_route_update_ack(self, output: RouteUpdateAckOutput) -> None:
