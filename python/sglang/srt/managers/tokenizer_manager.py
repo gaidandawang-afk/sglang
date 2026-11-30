@@ -4423,12 +4423,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
-        if self.fault_tolerance is not None and msg.slot_count:
-            self.fault_tolerance.observe_elastic_scale(msg)
-        self._dispatch_to_scheduler(msg)
-        self.elastic_worker_count = physical_ep_size_to_dp_size(
+        worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
         )
+        if self.fault_tolerance is not None:
+            if msg.slot_count:
+                self.fault_tolerance.observe_elastic_scale(msg)
+            elif msg.direction == "shrink":
+                # FT commits its topology after the route ACK. Retire the DPC slots now.
+                msg.slot_offset = worker_count
+                msg.slot_count = self.elastic_worker_count - worker_count
+        self._dispatch_to_scheduler(msg)
+        self.elastic_worker_count = worker_count
         if self.elastic_pending_stages:
             # Intermediate stage: keep pending_ep_size and the shrink gate as they are.
             self.update_control_communicator_fan_out(self.elastic_worker_count)

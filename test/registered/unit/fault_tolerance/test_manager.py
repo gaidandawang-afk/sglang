@@ -183,6 +183,36 @@ def test_active_shrink_changes_retry_targets_and_allows_regrow(
     assert manager._route_dp_mask == [True, True, True, True]
 
 
+def test_fault_shrink_forwards_retired_slots_without_committing_ft_topology(
+    ft_manager_with_four_dps,
+):
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+    tokenizer = SimpleNamespace(
+        fault_tolerance=ft_manager_with_four_dps,
+        attn_replica_size=2,
+        elastic_worker_count=4,
+        elastic_pending_stages=[],
+        elastic_staged_from=None,
+        _dispatch_to_scheduler=Mock(),
+        _clear_staged_scale=Mock(),
+        update_control_communicator_fan_out=Mock(),
+        _open_elastic_shrink_gate=Mock(),
+    )
+    update = ElasticScaleUpdateReq(
+        success=True, effective_ep_size=6, direction="shrink"
+    )
+    TokenizerManager.forward_elastic_scale_update(tokenizer, update)
+
+    forwarded = tokenizer._dispatch_to_scheduler.call_args.args[0]
+    assert forwarded.effective_ep_size == 6
+    assert forwarded.slot_offset == 3
+    assert forwarded.slot_count == 1
+    assert tokenizer.elastic_retired_ranks == [3]
+    assert ft_manager_with_four_dps.state.expected_dp_ranks() == [0, 1, 2, 3]
+    tokenizer.update_control_communicator_fan_out.assert_called_once_with(3)
+
+
 @pytest.mark.parametrize("instruction", ["retry", "scale_down"])
 @pytest.mark.parametrize("request_id", [{}, {"request_id": ""}, {"request_id": 0}])
 def test_apply_requires_client_request_id(instruction, request_id):
