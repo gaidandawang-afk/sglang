@@ -24,7 +24,6 @@ from sglang.srt.managers.io_struct import (
     FaultToleranceRankFaultOutput,
 )
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
-from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import notify_node_main_process_failure
 
@@ -91,6 +90,11 @@ class SchedulerFaultToleranceMixin:
             for req in batch.reqs:
                 if should_discard(req):
                     discarded_by_rid.setdefault(req.rid, req)
+        # MLP sync can fail after prefill allocated KV and before the batch is
+        # returned to the event loop.
+        for req in self.prefill_launched_reqs:
+            if should_discard(req):
+                discarded_by_rid.setdefault(req.rid, req)
         if self.chunked_req is not None and should_discard(self.chunked_req):
             discarded_by_rid.setdefault(self.chunked_req.rid, self.chunked_req)
         return discarded_by_rid
@@ -114,7 +118,7 @@ class SchedulerFaultToleranceMixin:
     def _ft_discard_inflight_window(self: Scheduler) -> None:
         discarded_reqs = self._ft_inflight_reqs()
         for req in discarded_reqs.values():
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
+            self.request_retirer.release(req, checkpoint=False)
 
         self.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
         if self.chunked_req is not None and self.chunked_req.rid in discarded_reqs:

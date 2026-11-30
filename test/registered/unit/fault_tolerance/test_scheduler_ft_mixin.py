@@ -1,7 +1,7 @@
 import sys
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import Mock, call, create_autospec
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -29,6 +29,8 @@ def scheduler(monkeypatch):
     scheduler.cur_batch_for_debug = None
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(reqs=[])
+    scheduler.prefill_launched_reqs = []
+    scheduler.request_retirer = SimpleNamespace(release=Mock())
     scheduler.chunked_req = None
     scheduler.tree_cache = object()
     with (
@@ -119,7 +121,7 @@ def test_shutdown_exceptions_propagate(scheduler, error):
     scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
 
 
-def test_inflight_requests_are_aborted_and_released_once(scheduler, monkeypatch):
+def test_inflight_requests_are_aborted_and_released_once(scheduler):
     def request(rid, finished=False, owns_kv=False):
         return SimpleNamespace(
             rid=rid,
@@ -131,22 +133,29 @@ def test_inflight_requests_are_aborted_and_released_once(scheduler, monkeypatch)
     retained = request("retained", finished=True, owns_kv=True)
     completed = request("completed", finished=True)
     chunked = request("chunked")
+    unreturned_prefill = request("unreturned_prefill", owns_kv=True)
     batch = SimpleNamespace(reqs=[active, retained, completed])
     scheduler.cur_batch_for_debug = scheduler.last_batch = scheduler.running_batch = (
         batch
     )
     scheduler._ft_result_queue = deque([(batch, None)])
     scheduler.chunked_req = chunked
-    release = create_autospec(ft.release_kv_cache)
-    monkeypatch.setattr(ft, "release_kv_cache", release)
+    scheduler.prefill_launched_reqs = [active, unreturned_prefill]
+    release = scheduler.request_retirer.release
 
     scheduler._ft_abort_inflight_window()
     sent = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args_list
-    assert [call.args[0].rid for call in sent] == ["active", "retained", "chunked"]
+    assert [call.args[0].rid for call in sent] == [
+        "active",
+        "retained",
+        "unreturned_prefill",
+        "chunked",
+    ]
     scheduler._ft_discard_inflight_window()
     assert [call.args[0].rid for call in release.call_args_list] == [
         "active",
         "retained",
+        "unreturned_prefill",
         "chunked",
     ]
     assert all(call.kwargs == {"checkpoint": False} for call in release.call_args_list)
