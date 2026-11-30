@@ -20,6 +20,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -579,6 +580,20 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
 
 
 class TestDPAttentionAbortRoute(CustomTestCase):
+    @patch(
+        "sglang.srt.managers.data_parallel_controller.is_fault_tolerance_enabled",
+        return_value=True,
+    )
+    def test_abort_skips_disconnected_peer_with_ft(self, _ft_enabled):
+        ctl = _make_controller(num_dp_ranks=3)
+        ctl.workers[1].send_pyobj.side_effect = zmq.Again()
+        abort = AbortReq(rid="victim")
+
+        ctl.send_to_all_workers(abort)
+
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_called_once_with(abort, flags=zmq.NOBLOCK)
+
     def test_abort_is_applied_after_its_request_on_the_owner_rank(self):
         """An accepted abort for a request on DP rank 1 must reach rank 1 after the
         request, even when rank 1 drained its socket just before the request arrived."""

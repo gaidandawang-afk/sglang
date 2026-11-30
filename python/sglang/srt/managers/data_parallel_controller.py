@@ -314,16 +314,15 @@ class DataParallelController:
             start_cpu_monitor_thread("data_parallel_controller")
 
     def _send_to_worker(self, slot: int, obj) -> None:
-        if slot not in self._draining_slots:
+        if slot not in self._draining_slots and not is_fault_tolerance_enabled():
             sock_send(self.workers[slot], obj)
             return
-        # A retiree exits before the DPC learns it left, and a blocking send to its
-        # peerless PUSH socket would wedge this loop. A live peer never refuses
-        # (SNDHWM=0), so only a departed retiree's message is dropped.
+        # A worker can leave before the DPC learns it left. With SNDHWM=0, a
+        # nonblocking send still queues to connected workers.
         try:
             sock_send(self.workers[slot], obj, flags=zmq.NOBLOCK)
         except zmq.Again:
-            logger.debug("[DPC] retiring slot %d has left; dropped %s", slot, type(obj))
+            logger.debug("[DPC] slot %d has no peer; dropped %s", slot, type(obj))
 
     def send_to_all_workers(self, obj):
         for i, worker in enumerate(self.workers):
@@ -337,10 +336,9 @@ class DataParallelController:
 
     def send_to_target_workers(self, obj, targets: list[int]):
         for rank in targets:
-            worker = self.workers[rank]
-            if worker is None:
+            if self.workers[rank] is None:
                 raise ValueError(f"DP rank {rank} has no scheduler socket")
-            sock_send(worker, obj)
+            self._send_to_worker(rank, obj)
 
     def send_fault_tolerance_command(self, obj: FaultToleranceCommandReqInput):
         self.send_to_target_workers(obj, obj.target_ranks)
