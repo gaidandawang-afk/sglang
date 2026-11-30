@@ -1392,8 +1392,6 @@ def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
     # Not mid-resize: is_active_equal_last's sync can hang on a departing/arriving peer.
     if elastic_ep_state is None or ElasticEPStateManager.is_scale_pending():
         return False
-    # Polled on the host, not inside the combine, so replayed decode graphs reach it.
-    ElasticEPStateManager.poll_faults()
     if elastic_ep_state.is_active_equal_last():
         return False
     elastic_ep_state.snapshot_active_to_last()

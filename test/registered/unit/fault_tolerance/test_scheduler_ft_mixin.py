@@ -52,6 +52,29 @@ def test_normal_exit_does_not_restart(scheduler):
     scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
 
 
+def test_forward_polls_rank_loss_before_automatic_rebalance(scheduler, monkeypatch):
+    import torch
+
+    from sglang.srt.model_executor import model_runner
+
+    state = SimpleNamespace(
+        active_ranks=torch.ones(2, dtype=torch.bool),
+        last_active_ranks=torch.ones(2, dtype=torch.bool),
+        pending_ep_size=None,
+    )
+    elastic = model_runner.ElasticEPStateManager
+    monkeypatch.setattr(elastic, "_instance", state)
+    monkeypatch.setattr(elastic, "poll_faults", lambda: state.active_ranks[1].zero_())
+    rebalance = Mock()
+    monkeypatch.setattr(model_runner, "maybe_rebalance_after_rank_fault", rebalance)
+
+    with pytest.raises(RuntimeError, match="Elastic EP membership loss"):
+        model_runner.ModelRunner._maybe_rebalance_after_rank_fault(
+            scheduler.tp_worker.model_runner, None, None, None
+        )
+    rebalance.assert_not_called()
+
+
 @pytest.mark.parametrize("strategy", ["pause", "continue"])
 def test_fault_reenters_loop_with_expected_state(scheduler, strategy):
     queue = deque([(SimpleNamespace(reqs=[]), None)])
