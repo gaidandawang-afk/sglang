@@ -360,9 +360,9 @@ class DataParallelController:
         ]
         self._refresh_active_workers()
         if (
-            get_exec().moe.elastic_ep_backend is not None
+            ranks.request_id is not None
+            and get_exec().moe.elastic_ep_backend is not None
             and is_fault_tolerance_enabled()
-            and ranks.request_id is not None
         ):
             ack = RouteUpdateAckOutput(request_id=ranks.request_id)
             sock_send(self.send_to_tokenizer, ack)
