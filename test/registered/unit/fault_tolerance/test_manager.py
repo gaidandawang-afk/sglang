@@ -12,7 +12,6 @@ from sglang.srt.fault_tolerance.manager import FaultToleranceManager
 from sglang.srt.fault_tolerance.protocol import parse_apply_request
 from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
-    ElasticEPRejoinOutput,
     ElasticScaleUpdateReq,
     FaultToleranceCommandReqOutput,
     FaultToleranceDPExitOutput,
@@ -113,11 +112,15 @@ def test_protocol_and_state_contract():
     )
     assert (
         manager.observe_active_ranks(
-            ElasticEPRejoinOutput(status=[True, False, False, False])
+            ActiveRanksOutput(
+                status=[True, False, False, False], recovered_ep_ranks=[2]
+            )
         )
         is None
     )
-    rejoin = ElasticEPRejoinOutput(status=[True, True, False, False])
+    rejoin = ActiveRanksOutput(
+        status=[True, True, False, False], recovered_ep_ranks=[2, 3]
+    )
     update = manager.observe_active_ranks(msgpack_decode(msgpack_encode(rejoin)))
     assert update.status == [True, True, False, False]
     assert manager.status()[1]["engines"][1]["status"] == "healthy"

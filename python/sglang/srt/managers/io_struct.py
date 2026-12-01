@@ -2600,12 +2600,7 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
 class ActiveRanksOutput(BaseReq, kw_only=True):
     status: List[bool]
     request_id: Optional[str] = None
-
-
-class ElasticEPRejoinOutput(BaseReq, kw_only=True):
-    """The DP mask after native Elastic EP rejoin completes."""
-
-    status: List[bool]
+    recovered_ep_ranks: Optional[List[int]] = None
 
 
 class FaultToleranceDPExitOutput(BaseReq, kw_only=True):

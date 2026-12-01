@@ -5886,6 +5886,7 @@ class Scheduler(
             collapse_physical_rank_status,
         )
 
+        model_runner = self.tp_worker.model_runner
         inst = ElasticEPStateManager.instance()
         if inst is not None and inst.active_ranks_cpu is not None:
             dp_status = collapse_physical_rank_status(
@@ -5893,23 +5894,27 @@ class Scheduler(
                 attn_replica_size(),
             )
             self.ipc_channels.send_to_tokenizer.send_output(
-                ActiveRanksOutput(status=dp_status)
+                ActiveRanksOutput(
+                    status=dp_status,
+                    recovered_ep_ranks=model_runner._recovered_ep_ranks or None,
+                )
             )
+            model_runner._recovered_ep_ranks = []
         else:
             logger.debug("[Elastic EP] active rank state is unavailable")
             return
 
-        self._publish_pending_elastic_ep_update(self.tp_worker.model_runner)
+        self._publish_pending_elastic_scale(self.tp_worker.model_runner)
 
-    def _publish_pending_elastic_ep_update(self, model_runner) -> None:
-        """Send an Elastic EP completion notice once the cohort can serve it."""
+    def _publish_pending_elastic_scale(self, model_runner) -> None:
+        """Send a finished scale's completion notice once the cohort can serve it."""
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 
-        pending = model_runner._pending_elastic_ep_update
+        pending = model_runner._pending_elastic_scale_update
         if pending is None or ElasticEPStateManager.get_scale_phase() == "warming_up":
             return
         self.ipc_channels.send_to_tokenizer.send_output(pending)
-        model_runner._pending_elastic_ep_update = None
+        model_runner._pending_elastic_scale_update = None
 
     def _relay_forward_payload(
         self,
@@ -6272,7 +6277,7 @@ class Scheduler(
         # Same event loop as forward(), so forward_pass_id > 0 means one has returned.
         ElasticEPStateManager.settle_warmup(served=model_runner.forward_pass_id > 0)
         # The only drain on an idle cohort; settle_warmup's deadline releases it there.
-        self._publish_pending_elastic_ep_update(model_runner)
+        self._publish_pending_elastic_scale(model_runner)
 
     @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
     def on_idle(self):
