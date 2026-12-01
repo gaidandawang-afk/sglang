@@ -167,6 +167,8 @@ class SchedulerFaultToleranceMixin:
             return None
 
         self._ft_discard_inflight_window()
+        if new_ep_size is not None:
+            model_runner.maybe_recapture_elastic_graphs()
         self.pause_state.resume()
         self._ft_pause_deadline = None
 

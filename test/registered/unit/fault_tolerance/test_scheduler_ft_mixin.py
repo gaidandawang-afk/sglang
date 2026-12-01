@@ -288,7 +288,16 @@ def test_joiner_acks_its_global_dp_slot(scheduler):
 
 def test_scale_down_reports_shorter_world_before_ack(scheduler):
     scheduler.pause_state.pause()
-    scheduler.tp_worker.model_runner.shrink_elastic_ep_after_rank_loss.return_value = 2
+    runner = scheduler.tp_worker.model_runner
+    runner.shrink_elastic_ep_after_rank_loss.return_value = 2
+    send_output = scheduler.ipc_channels.send_to_tokenizer.send_output
+
+    def recapture():
+        assert scheduler.pause_state.paused
+        runner.shrink_elastic_ep_after_rank_loss.assert_called_once_with()
+        send_output.assert_not_called()
+
+    runner.maybe_recapture_elastic_graphs.side_effect = recapture
     prepare = ft.FaultToleranceCommandReqInput(
         request_id="scale-down",
         command="scale_down_prepare",
@@ -300,7 +309,9 @@ def test_scale_down_reports_shorter_world_before_ack(scheduler):
         request_id="scale-down", command="scale_down", target_ranks=[0, 1]
     )
     result = scheduler.handle_fault_tolerance_command(req)
-    report = scheduler.ipc_channels.send_to_tokenizer.send_output.call_args.args[0]
+    runner.maybe_recapture_elastic_graphs.assert_called_once_with()
+    assert not scheduler.pause_state.paused
+    report = send_output.call_args.args[0]
     assert (report.success, report.effective_ep_size, report.slot_count) == (True, 2, 0)
     assert report.direction == "shrink"
     assert (result.request_id, result.rank) == ("scale-down", 0)
