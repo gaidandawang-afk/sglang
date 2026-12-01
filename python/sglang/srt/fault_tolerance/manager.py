@@ -281,12 +281,11 @@ class FaultToleranceManager:
     ) -> Optional[ActiveRanksOutput]:
         st = self.state
         st.runtime_active_dp_mask = list(ranks.status)
-        # Only a report carrying the native rejoin completion may restore membership.
-        if ranks.recovered_ep_ranks:
-            for dp_rank, active in enumerate(ranks.status[: st.dp_size]):
-                if active and not self._route_dp_mask[dp_rank]:
-                    st.exited_dp_ranks.discard(dp_rank)
-                    st.expected_dp_mask[dp_rank] = True
+        # Native rejoin can restore an original slot after FT scale-down commits.
+        for dp_rank, active in enumerate(ranks.status[: st.dp_size]):
+            if active and not st.expected_dp_mask[dp_rank]:
+                st.exited_dp_ranks.discard(dp_rank)
+                st.expected_dp_mask[dp_rank] = True
         return self._update_route_after_observation()
 
     def observe_dp_exit(

@@ -466,7 +466,6 @@ class ModelRunner:
         self._elastic_pending_graph_recapture = False
         # Set by the scheduler, which owns the retiree's terminal park.
         self.elastic_park_hook: Optional[Callable[[], None]] = None
-        self._recovered_ep_ranks: List[int] = []
         self.init_new_workspace = False
         self.draft_model_idx = draft_model_idx
         # HiSparse owns target KV only. Draft KV keeps its logical GPU page
@@ -2719,8 +2718,6 @@ class ModelRunner:
             current_platform.synchronize()
             if try_recover_faulted_ranks(ranks_to_recover):
                 self._finalize_recovered_ep_ranks(ranks_to_recover)
-                if is_fault_tolerance_enabled():
-                    self._recovered_ep_ranks = ranks_to_recover
             return
 
         # Shrinks run from is_shrink_pending(), whose timeout also abandons the FSM;

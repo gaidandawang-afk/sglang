@@ -77,53 +77,6 @@ def test_forward_polls_rank_loss_before_automatic_rebalance(scheduler, monkeypat
     rebalance.assert_not_called()
 
 
-@pytest.mark.parametrize("success", [False, True])
-def test_native_rejoin_marks_one_active_ranks_report(scheduler, monkeypatch, success):
-    import torch
-
-    from sglang.srt.managers.io_struct import ActiveRanksOutput
-    from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.model_executor import model_runner
-
-    state = SimpleNamespace(
-        effective_ep_size=4,
-        pending_ep_size=None,
-        scale_phase="idle",
-        has_scaled=False,
-        active_ranks_cpu=torch.tensor([1, 1, 0, 0, 0, 0]),
-    )
-    monkeypatch.setattr(model_runner.ElasticEPStateManager, "_instance", state)
-    monkeypatch.setattr(model_runner, "current_platform", Mock())
-    recover = Mock(return_value=success)
-    monkeypatch.setattr(model_runner, "try_recover_faulted_ranks", recover)
-    runner = scheduler.tp_worker.model_runner
-    runner._pending_elastic_scale_update = None
-    runner._recovered_ep_ranks = []
-    scheduler.attn_dp_enabled = True
-    scheduler._publish_pending_elastic_scale = Mock()
-
-    def finalize(ranks):
-        state.active_ranks_cpu[ranks] = 1
-
-    runner._finalize_recovered_ep_ranks.side_effect = finalize
-    with (
-        get_exec().moe.override(elastic_ep_backend="mooncake"),
-        get_parallel().override(attn_tp_size=2, attn_cp_size=1),
-    ):
-        model_runner.ModelRunner.maybe_join_ep_ranks(runner)
-        Scheduler._maybe_report_active_ranks(scheduler)
-        Scheduler._maybe_report_active_ranks(scheduler)
-
-    recover.assert_called_once_with([2, 3])
-    assert runner._pending_elastic_scale_update is None
-    status = [True, success, False]
-    recovered = [2, 3] if success else None
-    assert scheduler.ipc_channels.send_to_tokenizer.send_output.call_args_list == [
-        call(ActiveRanksOutput(status=status, recovered_ep_ranks=recovered)),
-        call(ActiveRanksOutput(status=status)),
-    ]
-
-
 @pytest.mark.parametrize("strategy", ["pause", "continue"])
 def test_fault_reenters_loop_with_expected_state(scheduler, strategy):
     queue = deque([(SimpleNamespace(reqs=[]), None)])

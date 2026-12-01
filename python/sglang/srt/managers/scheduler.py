@@ -5886,7 +5886,6 @@ class Scheduler(
             collapse_physical_rank_status,
         )
 
-        model_runner = self.tp_worker.model_runner
         inst = ElasticEPStateManager.instance()
         if inst is not None and inst.active_ranks_cpu is not None:
             dp_status = collapse_physical_rank_status(
@@ -5894,12 +5893,8 @@ class Scheduler(
                 attn_replica_size(),
             )
             self.ipc_channels.send_to_tokenizer.send_output(
-                ActiveRanksOutput(
-                    status=dp_status,
-                    recovered_ep_ranks=model_runner._recovered_ep_ranks or None,
-                )
+                ActiveRanksOutput(status=dp_status)
             )
-            model_runner._recovered_ep_ranks = []
         else:
             logger.debug("[Elastic EP] active rank state is unavailable")
             return

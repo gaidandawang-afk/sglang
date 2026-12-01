@@ -103,24 +103,22 @@ def test_protocol_and_state_contract():
     assert manager.admission_error(0) is None
     assert "not active" in manager.admission_error(1)
     assert manager.status()[1]["engines"][1]["status"] == "dead"
-    manager.state.expected_dp_mask[1] = False
     assert (
         manager.observe_active_ranks(
             ActiveRanksOutput(status=[True, True, False, False])
         )
         is None
     )
+    assert manager.state.exited_dp_ranks == {1}
+
+    manager.state.expected_dp_mask[1] = False
     assert (
         manager.observe_active_ranks(
-            ActiveRanksOutput(
-                status=[True, False, False, False], recovered_ep_ranks=[2]
-            )
+            ActiveRanksOutput(status=[True, False, False, False])
         )
         is None
     )
-    rejoin = ActiveRanksOutput(
-        status=[True, True, False, False], recovered_ep_ranks=[2, 3]
-    )
+    rejoin = ActiveRanksOutput(status=[True, True, False, False])
     update = manager.observe_active_ranks(msgpack_decode(msgpack_encode(rejoin)))
     assert update.status == [True, True, False, False]
     assert manager.status()[1]["engines"][1]["status"] == "healthy"
