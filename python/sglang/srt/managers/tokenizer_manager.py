@@ -107,6 +107,7 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ElasticDrainClearReq,
+    ElasticEPRejoinOutput,
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
@@ -1106,6 +1107,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Same skip-detokenizer forwarding case as above.
                 (ConfigureLoggingReq, lambda x: None),
                 (ActiveRanksOutput, self.update_active_ranks),
+                (ElasticEPRejoinOutput, self.update_active_ranks),
                 (FaultToleranceDPExitOutput, self.update_ft_dp_exit),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
@@ -4379,7 +4381,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.out_list.append(out)
         state.event.set()
 
-    def update_active_ranks(self, ranks: ActiveRanksOutput):
+    def update_active_ranks(self, ranks: ActiveRanksOutput | ElasticEPRejoinOutput):
         if self.fault_tolerance is not None:
             ranks = self.fault_tolerance.observe_active_ranks(ranks)
             if ranks is None:

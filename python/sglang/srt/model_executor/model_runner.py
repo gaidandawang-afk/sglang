@@ -79,6 +79,7 @@ from sglang.srt.elastic_ep.scale_down_finalizer import (
 )
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
+    collapse_physical_rank_status,
     physical_ep_size_to_dp_size,
 )
 from sglang.srt.environ import envs
@@ -462,11 +463,10 @@ class ModelRunner:
         self.attention_chunk_size = model_config.attention_chunk_size
         self.enable_elastic_ep = get_exec().moe.elastic_ep_backend is not None
         self.forward_pass_id = 0
-        self._pending_elastic_scale_update = None
+        self._pending_elastic_ep_update = None
         self._elastic_pending_graph_recapture = False
         # Set by the scheduler, which owns the retiree's terminal park.
         self.elastic_park_hook: Optional[Callable[[], None]] = None
-        self._recovered_ep_ranks: List[int] = []
         self.init_new_workspace = False
         self.draft_model_idx = draft_model_idx
         # HiSparse owns target KV only. Draft KV keeps its logical GPU page
@@ -2441,7 +2441,7 @@ class ModelRunner:
             return
         from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
-        self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+        self._pending_elastic_ep_update = ElasticScaleUpdateReq(
             success=False,
             effective_ep_size=effective_size,
             error=error,
@@ -2577,7 +2577,7 @@ class ModelRunner:
             from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
             # Mixed grows are rejected, so a recover batch is the contiguous tail too.
-            self._pending_elastic_scale_update = ElasticScaleUpdateReq(
+            self._pending_elastic_ep_update = ElasticScaleUpdateReq(
                 success=True,
                 effective_ep_size=target_size,
                 slot_offset=effective_dp_size,
@@ -2720,7 +2720,13 @@ class ModelRunner:
             if try_recover_faulted_ranks(ranks_to_recover):
                 self._finalize_recovered_ep_ranks(ranks_to_recover)
                 if is_fault_tolerance_enabled():
-                    self._recovered_ep_ranks = ranks_to_recover
+                    from sglang.srt.managers.io_struct import ElasticEPRejoinOutput
+
+                    self._pending_elastic_ep_update = ElasticEPRejoinOutput(
+                        status=collapse_physical_rank_status(
+                            state.active_ranks_cpu.tolist(), attn_replica_size()
+                        )
+                    )
             return
 
         # Shrinks run from is_shrink_pending(), whose timeout also abandons the FSM;
@@ -2942,7 +2948,7 @@ class ModelRunner:
         self.forward_pass_id = 0
         self._elastic_pending_graph_recapture |= result.request_graph_recapture
         if result.scale_update is not None:
-            self._pending_elastic_scale_update = result.scale_update
+            self._pending_elastic_ep_update = result.scale_update
 
 
 def _is_block_fp8(layer: torch.nn.Module) -> bool:

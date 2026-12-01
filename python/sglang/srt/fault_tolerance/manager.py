@@ -19,6 +19,7 @@ from sglang.srt.fault_tolerance.ft_state import FaultToleranceState
 from sglang.srt.fault_tolerance.protocol import FaultToleranceApplyRequest
 from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
+    ElasticEPRejoinOutput,
     ElasticScaleUpdateReq,
     FaultToleranceCommandReqInput,
     FaultToleranceCommandReqOutput,
@@ -278,15 +279,13 @@ class FaultToleranceManager:
         )
 
     def observe_active_ranks(
-        self, ranks: ActiveRanksOutput
+        self, ranks: ActiveRanksOutput | ElasticEPRejoinOutput
     ) -> Optional[ActiveRanksOutput]:
         st = self.state
         st.runtime_active_dp_mask = list(ranks.status)
-        # The orchestrator serializes native rejoin with FT operations.
-        if not self.recovery_in_progress:
-            for rank in ranks.recovered_ep_ranks or ():
-                dp_rank = rank // st.global_ranks_per_dp
-                if dp_rank < st.dp_size and ranks.status[dp_rank]:
+        if isinstance(ranks, ElasticEPRejoinOutput):
+            for dp_rank, active in enumerate(ranks.status[: st.dp_size]):
+                if active:
                     st.exited_dp_ranks.discard(dp_rank)
                     st.expected_dp_mask[dp_rank] = True
         return self._update_route_after_observation()
