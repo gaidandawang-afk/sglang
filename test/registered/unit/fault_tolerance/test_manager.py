@@ -92,7 +92,9 @@ def test_protocol_and_state_contract():
         max_ep_size=8,
         fault_tolerance_on_error_strategy="pause",
     ):
-        manager = FaultToleranceManager(send_to_scheduler=AsyncMock())
+        manager = FaultToleranceManager(
+            send_to_scheduler=AsyncMock(), on_scale_down_committed=Mock()
+        )
     assert manager.state.dp_size == 2
     assert manager.status()[1]["total_engines"] == 2
     assert manager._route_dp_mask == [True, True, False, False]
@@ -145,7 +147,9 @@ def ft_manager_with_four_dps():
         fault_tolerance_on_error_strategy="pause",
         fault_tolerance_timeout=0,
     ):
-        yield FaultToleranceManager(send_to_scheduler=AsyncMock())
+        yield FaultToleranceManager(
+            send_to_scheduler=AsyncMock(), on_scale_down_committed=Mock()
+        )
 
 
 def test_active_shrink_changes_retry_targets_and_allows_regrow(
@@ -183,21 +187,22 @@ def test_active_shrink_changes_retry_targets_and_allows_regrow(
     assert manager._route_dp_mask == [True, True, True, True]
 
 
-def test_fault_shrink_forwards_retired_slots_without_committing_ft_topology(
+def test_fault_shrink_commits_all_retired_slots_after_route_ack(
     ft_manager_with_four_dps,
 ):
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
+    manager = ft_manager_with_four_dps
     tokenizer = SimpleNamespace(
-        fault_tolerance=ft_manager_with_four_dps,
+        fault_tolerance=manager,
         attn_replica_size=2,
         elastic_worker_count=4,
-        elastic_pending_stages=[],
-        elastic_staged_from=None,
+        elastic_retired_ranks=[],
         _dispatch_to_scheduler=Mock(),
-        _clear_staged_scale=Mock(),
         update_control_communicator_fan_out=Mock(),
-        _open_elastic_shrink_gate=Mock(),
+    )
+    manager.on_scale_down_committed.side_effect = (
+        lambda ranks: TokenizerManager._commit_ft_scale_down(tokenizer, ranks)
     )
     update = ElasticScaleUpdateReq(
         success=True, effective_ep_size=6, direction="shrink"
@@ -208,8 +213,30 @@ def test_fault_shrink_forwards_retired_slots_without_committing_ft_topology(
     assert forwarded.effective_ep_size == 6
     assert forwarded.slot_offset == 3
     assert forwarded.slot_count == 1
-    assert tokenizer.elastic_retired_ranks == [3]
-    assert ft_manager_with_four_dps.state.expected_dp_ranks() == [0, 1, 2, 3]
+    assert tokenizer.elastic_worker_count == 3
+    assert tokenizer.elastic_retired_ranks == []
+    assert manager.state.expected_dp_ranks() == [0, 1, 2, 3]
+    tokenizer.update_control_communicator_fan_out.assert_not_called()
+
+    async def ack_route(output):
+        assert output.status == [True, False, True, False]
+        assert tokenizer.elastic_retired_ranks == []
+        manager.handle_route_update_ack(
+            RouteUpdateAckOutput(request_id=output.request_id)
+        )
+
+    async def scale_down():
+        manager.bind_event_loop(asyncio.get_running_loop())
+        manager.state.unhealthy_dp_ranks.update([0, 2])
+        manager._send_command_collect = AsyncMock()
+        manager.send_to_scheduler.side_effect = ack_route
+        return await manager._apply_scale_down([1, 3], timeout=1)
+
+    assert asyncio.run(scale_down()) is None
+    assert manager.state.expected_dp_ranks() == [0, 2]
+    assert manager.routed_dp_ranks(3) == {0, 2}
+    assert tokenizer.elastic_retired_ranks == [1, 3]
+    assert tokenizer.elastic_scale_phase == "serving_shrunk"
     tokenizer.update_control_communicator_fan_out.assert_called_once_with(3)
 
 

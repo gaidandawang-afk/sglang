@@ -7,7 +7,7 @@ import os
 import time
 import traceback
 import uuid
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from sglang.srt.elastic_ep.topology import attn_replica_size
 from sglang.srt.fault_tolerance.constants import (
@@ -53,8 +53,11 @@ class PendingFTCommand:
 
 
 class FaultToleranceManager:
-    def __init__(self, *, send_to_scheduler):
+    def __init__(
+        self, *, send_to_scheduler, on_scale_down_committed: Callable[[List[int]], None]
+    ):
         self.send_to_scheduler = send_to_scheduler
+        self.on_scale_down_committed = on_scale_down_committed
         parallel = get_parallel()
         self.state = FaultToleranceState(
             dp_size=parallel.num_dp_ranks,
@@ -233,7 +236,15 @@ class FaultToleranceManager:
         for rank in requested:
             st.expected_dp_mask[rank] = False
         st.unhealthy_dp_ranks.difference_update(requested)
+        self.on_scale_down_committed(sorted(requested))
         return None
+
+    def routed_dp_ranks(self, slot_count: int) -> frozenset[int]:
+        return frozenset(
+            rank
+            for rank, active in enumerate(self._route_dp_mask[:slot_count])
+            if active
+        )
 
     def admission_error(self, routed_dp_rank: Optional[int]) -> Optional[str]:
         if routed_dp_rank is not None and not self._route_dp_mask[routed_dp_rank]:

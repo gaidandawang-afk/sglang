@@ -2486,6 +2486,7 @@ class ModelRunner:
                 f"Elastic EP shrink needs WORLD width {new_size}, got {world_size}."
             )
         if new_size == old_size:
+            state.scale_phase = "serving_shrunk"
             return None
 
         ep_rank = self._elastic_global_rank()

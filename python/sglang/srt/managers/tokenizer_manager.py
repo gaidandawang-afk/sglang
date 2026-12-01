@@ -932,6 +932,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Per-node DPC control only stops locally owned scheduler processes.
         self.fault_tolerance = FaultToleranceManager(
             send_to_scheduler=self._async_dispatch_to_scheduler,
+            on_scale_down_committed=self._commit_ft_scale_down,
         )
 
     def init_request_logging_and_dumping(self):
@@ -4383,7 +4384,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             ranks = self.fault_tolerance.observe_active_ranks(ranks)
             if ranks is None:
                 return
+            self.update_control_communicator_fan_out(self.elastic_worker_count)
         self._dispatch_to_scheduler(ranks)
+
+    def _commit_ft_scale_down(self, removed_dp_ranks: List[int]) -> None:
+        self.elastic_retired_ranks = removed_dp_ranks
+        self.elastic_scale_phase = "serving_shrunk"
+        self.elastic_last_error = None
+        self.update_control_communicator_fan_out(self.elastic_worker_count)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -4430,9 +4438,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if msg.slot_count:
                 self.fault_tolerance.observe_elastic_scale(msg)
             elif msg.direction == "shrink":
-                # FT commits its topology after the route ACK. Retire the DPC slots now.
+                # Only the tail changes the slot width. FT publishes retirement
+                # and control membership after the DPC acknowledges the route mask.
                 msg.slot_offset = worker_count
                 msg.slot_count = self.elastic_worker_count - worker_count
+                self._dispatch_to_scheduler(msg)
+                self.elastic_worker_count = worker_count
+                return
         self._dispatch_to_scheduler(msg)
         self.elastic_worker_count = worker_count
         if self.elastic_pending_stages:
@@ -4670,6 +4682,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self.fault_tolerance is not None:
             active_ranks = self.fault_tolerance.observe_dp_exit(event)
             if active_ranks is not None:
+                self.update_control_communicator_fan_out(self.elastic_worker_count)
                 self._dispatch_to_scheduler(active_ranks)
 
     def _handle_open_session_req_output(self, recv_obj):
