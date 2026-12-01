@@ -187,7 +187,7 @@ def test_active_shrink_changes_retry_targets_and_allows_regrow(
     assert manager._route_dp_mask == [True, True, True, True]
 
 
-def test_fault_shrink_commits_all_retired_slots_after_route_ack(
+def test_fault_shrink_updates_membership_without_changing_native_operation_state(
     ft_manager_with_four_dps,
 ):
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -198,11 +198,14 @@ def test_fault_shrink_commits_all_retired_slots_after_route_ack(
         attn_replica_size=2,
         elastic_worker_count=4,
         elastic_retired_ranks=[],
+        elastic_scale_phase="serving_expanded",
+        elastic_last_error=None,
+        elastic_operation_id="native-grow",
         _dispatch_to_scheduler=Mock(),
         update_control_communicator_fan_out=Mock(),
     )
-    manager.on_scale_down_committed.side_effect = (
-        lambda ranks: TokenizerManager._commit_ft_scale_down(tokenizer, ranks)
+    manager.on_scale_down_committed.side_effect = lambda: (
+        TokenizerManager._commit_ft_scale_down(tokenizer)
     )
     update = ElasticScaleUpdateReq(
         success=True, effective_ep_size=6, direction="shrink"
@@ -235,8 +238,10 @@ def test_fault_shrink_commits_all_retired_slots_after_route_ack(
     assert asyncio.run(scale_down()) is None
     assert manager.state.expected_dp_ranks() == [0, 2]
     assert manager.routed_dp_ranks(3) == {0, 2}
-    assert tokenizer.elastic_retired_ranks == [1, 3]
-    assert tokenizer.elastic_scale_phase == "serving_shrunk"
+    assert tokenizer.elastic_retired_ranks == []
+    assert tokenizer.elastic_scale_phase == "serving_expanded"
+    assert tokenizer.elastic_last_error is None
+    assert tokenizer.elastic_operation_id == "native-grow"
     tokenizer.update_control_communicator_fan_out.assert_called_once_with(3)
 
 

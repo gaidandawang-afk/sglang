@@ -4387,10 +4387,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.update_control_communicator_fan_out(self.elastic_worker_count)
         self._dispatch_to_scheduler(ranks)
 
-    def _commit_ft_scale_down(self, removed_dp_ranks: List[int]) -> None:
-        self.elastic_retired_ranks = removed_dp_ranks
-        self.elastic_scale_phase = "serving_shrunk"
-        self.elastic_last_error = None
+    def _commit_ft_scale_down(self) -> None:
         self.update_control_communicator_fan_out(self.elastic_worker_count)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
@@ -4438,8 +4435,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if msg.slot_count:
                 self.fault_tolerance.observe_elastic_scale(msg)
             elif msg.direction == "shrink":
-                # Only the tail changes the slot width. FT publishes retirement
-                # and control membership after the DPC acknowledges the route mask.
+                # Only the tail changes the slot width. FT updates control
+                # membership after the DPC acknowledges the route mask.
                 msg.slot_offset = worker_count
                 msg.slot_count = self.elastic_worker_count - worker_count
                 self._dispatch_to_scheduler(msg)
