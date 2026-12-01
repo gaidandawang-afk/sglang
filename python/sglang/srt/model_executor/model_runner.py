@@ -2823,13 +2823,12 @@ class ModelRunner:
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
         state = ElasticEPStateManager.instance()
-        if state is not None and not ElasticEPStateManager.is_scale_pending():
+        if not ElasticEPStateManager.is_scale_pending():
             # Poll after the forward so replayed graphs reach the detector too.
             ElasticEPStateManager.poll_faults()
         if (
             is_fault_tolerance_enabled()
             and get_exec().features.fault_tolerance_on_error_strategy == "pause"
-            and state is not None
             and bool(
                 (state.last_active_ranks.bool() & ~state.active_ranks.bool()).any()
             )
