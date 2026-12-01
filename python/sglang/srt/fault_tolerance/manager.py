@@ -87,6 +87,9 @@ class FaultToleranceManager:
     def recovery_in_progress(self) -> bool:
         return any(not task.done() for task in self.asyncio_tasks)
 
+    def is_paused_or_recovering(self) -> bool:
+        return self.state.cluster_paused or self.recovery_in_progress
+
     def init_request_dispatcher(self) -> TypeBasedDispatcher:
         return TypeBasedDispatcher(
             [
@@ -249,11 +252,7 @@ class FaultToleranceManager:
     def admission_error(self, routed_dp_rank: Optional[int]) -> Optional[str]:
         if routed_dp_rank is not None and not self._route_dp_mask[routed_dp_rank]:
             return f"routed_dp_rank={routed_dp_rank} is not active"
-        if (
-            self.recovery_in_progress
-            or self.state.cluster_paused
-            or not any(self._route_dp_mask)
-        ):
+        if self.is_paused_or_recovering() or not any(self._route_dp_mask):
             return "fault_tolerance_paused"
         return None
 

@@ -2973,14 +2973,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
-        if self.fault_tolerance is not None:
-            if (
-                self.fault_tolerance.state.cluster_paused
-                or self.fault_tolerance.recovery_in_progress
-            ):
-                raise fastapi.HTTPException(
-                    status_code=409, detail="Fault tolerance recovery is required."
-                )
+        ft = self.fault_tolerance
+        if ft is not None and ft.is_paused_or_recovering():
+            raise fastapi.HTTPException(
+                status_code=409, detail="Fault tolerance recovery is required."
+            )
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
             return
