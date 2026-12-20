@@ -994,7 +994,7 @@ class PortArgs:
             reuses_primary_ports = is_joiner and not is_offset_joiner
             if is_offset_joiner:
                 port_base = server_args.port + ZMQ_TCP_PORT_DELTA
-                if port_base + NUM_DERIVED_PORTS > 65535:
+                if port_base + NUM_DERIVED_PORTS - 1 > 65535:
                     port_base = server_args.port - ZMQ_TCP_PORT_DELTA
             elif dist_init_port + NUM_DERIVED_PORTS > 65535:
                 port_base = dist_init_port - NUM_DERIVED_PORTS - 1
