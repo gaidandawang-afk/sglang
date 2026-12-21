@@ -627,5 +627,9 @@ POSITIONAL_FIELD_ORDER = (
     "disable_flash_rebalance",
     "mm_preprocess_cache_admission",
     "mm_feature_shm_budget_mb",
+    "enable_fault_tolerance",
+    "fault_tolerance_on_error_strategy",
+    "fault_tolerance_timeout",
+    "fault_tolerance_pause_timeout",
 )
 # fmt: on

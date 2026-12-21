@@ -10,6 +10,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
+from sglang.srt.fault_tolerance.pause import PauseVote
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,
@@ -185,6 +186,7 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    ft_pause_vote: Optional[PauseVote] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -226,6 +228,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                *([int(self.ft_pause_vote.requested)] if self.ft_pause_vote else []),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -253,6 +256,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                *([0] if self.ft_pause_vote else []),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -342,6 +346,8 @@ class MLPSyncBatchInfo:
         # `[:, 0, :]` slice -- that slice is non-contiguous once
         # attn_tp * attn_cp > 1, adding a gather kernel inside the wait.
         global_info_cpu = global_info_tensor.cpu()
+        if self.ft_pause_vote is not None:
+            self.ft_pause_vote.check(bool(global_info_cpu[..., -2].any()))
         tp0_info_cpu = global_info_cpu[:, 0, :]
         self.tp0_info_cpu = tp0_info_cpu
         # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
@@ -752,6 +758,7 @@ def prepare_mlp_sync_batch_raw(
     full_gc_vote: Optional[DPFullGCVote] = None,
     profiler_decode_hold: Optional[DPProfilerDecodeHold] = None,
     extension_word: Optional[DPExtensionWord] = None,
+    ft_pause_vote: Optional[PauseVote] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -880,8 +887,11 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        ft_pause_vote=ft_pause_vote,
     )
 
+    if ft_pause_vote is not None and skip_all_gather:
+        ft_pause_vote.check(ft_pause_vote.requested)
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
     elif not skip_all_gather:
@@ -1020,6 +1030,7 @@ class SchedulerDPAttnAdapter:
     # Whether this rank is due a full collection, and the collection that runs
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
+    ft_pause_vote: Optional[PauseVote] = None
     on_full_gc_vote: Optional[Callable[[], object]] = None
     # Whether this rank holds a profiler decode window's start, and what to do
     # with the step id and every rank's hold on numbered steps.
@@ -1091,6 +1102,7 @@ class SchedulerDPAttnAdapter:
             full_gc_vote=full_gc_vote,
             profiler_decode_hold=decode_hold,
             extension_word=extension_word,
+            ft_pause_vote=self.ft_pause_vote,
         )
         if extension_word is not None:
             self.on_extension_word(extension_word)
