@@ -57,14 +57,15 @@ from sglang.srt.elastic_ep.elastic_ep import (
     clear_expert_map_inbox,
     clear_recover_cohort,
     cohort_vote_via_store,
+    detect_rank_change,
     get_healthy_expert_location_src_rank,
     get_scale_cohort,
     join_faulted_rank_process_groups,
     join_process_groups,
     join_scale_process_group,
     live_cohort_size,
-    maybe_rebalance_after_rank_fault,
     mooncake_world_settle_probe,
+    rebalance_after_rank_fault,
     register_recover_cohort,
     register_scale_cohort,
     reset_barriers_after_failure,
@@ -1443,10 +1444,13 @@ class ModelRunner:
             src_rank=get_healthy_expert_location_src_rank(
                 invoked_in_elastic_ep_rejoin_path=True
             ),
-            preserve_dispatch_buffers=True,
         )
-        # Reuse the gatherers whose GPU counters the captured graph writes.
-        self._reinit_expert_distribution_recorder(keep_gatherers=True)
+        set_global_expert_distribution_recorder(
+            ExpertDistributionRecorder.init_new(
+                get_global_expert_location_metadata(),
+                rank=global_ep_rank,
+            )
+        )
 
         ElasticEPStateManager.instance().reset()
 
@@ -2765,14 +2769,11 @@ class ModelRunner:
             recorder.adopt_single_pass_gatherers(previous)
         set_global_expert_distribution_recorder(recorder)
 
-    def _broadcast_expert_location(
-        self, src_rank: int, *, preserve_dispatch_buffers: bool = False
-    ) -> None:
+    def _broadcast_expert_location(self, src_rank: int) -> None:
         broadcast_global_expert_location_metadata(
             model_config=self.model_config,
             moe_ep_rank=self._elastic_global_rank(),
             src_rank=src_rank,
-            preserve_dispatch_buffers=preserve_dispatch_buffers,
         )
 
     def _apply_dp_size(self, physical_ep_size: int, physical_ep_rank: int) -> int:
@@ -3160,10 +3161,10 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        if not detect_rank_change():
+            return output
+
         state = ElasticEPStateManager.instance()
-        if not ElasticEPStateManager.is_scale_pending():
-            # Poll after the forward so replayed graphs reach the detector too.
-            ElasticEPStateManager.poll_faults()
         if (
             is_fault_tolerance_enabled()
             and get_exec().features.fault_tolerance_on_error_strategy == "pause"
@@ -3172,7 +3173,7 @@ class ModelRunner:
             )
         ):
             raise RuntimeError("Elastic EP membership loss detected before EPLB")
-        if maybe_rebalance_after_rank_fault(eplb_manager=self.eplb_manager):
+        if rebalance_after_rank_fault(eplb_manager=self.eplb_manager):
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
         return output
 
@@ -3227,8 +3228,8 @@ class ModelRunner:
         src_rank = get_healthy_expert_location_src_rank(
             invoked_in_elastic_ep_rejoin_path=False
         )
-        self._broadcast_expert_location(src_rank, preserve_dispatch_buffers=True)
-        self._reinit_expert_distribution_recorder(keep_gatherers=True)
+        self._broadcast_expert_location(src_rank)
+        self._reinit_expert_distribution_recorder()
         ElasticEPStateManager.instance().reset()
         reset_barriers_after_failure()
         if (

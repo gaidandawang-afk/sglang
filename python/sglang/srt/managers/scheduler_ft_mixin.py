@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
-    maybe_rebalance_after_rank_fault,
+    rebalance_after_rank_fault,
 )
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
@@ -214,15 +214,11 @@ class SchedulerFaultToleranceMixin:
             return ack
 
         if recv_req.command == FT_OPERATION_RETRY:
-            if get_exec().features.fault_tolerance_on_error_strategy == "continue":
-                model_runner.update_fault_tolerance_active_ranks(
-                    None, recv_req.request_id
-                )
             new_ep_size = None
         elif recv_req.command == FT_OPERATION_SCALE_DOWN:
             if not self.pause_state.paused:
                 return None
-            maybe_rebalance_after_rank_fault(eplb_manager=model_runner.eplb_manager)
+            rebalance_after_rank_fault(eplb_manager=model_runner.eplb_manager)
             new_ep_size = model_runner.shrink_elastic_ep_after_rank_loss()
             if self._ft_pause_deadline is not None:
                 self._ft_discard_steps()
@@ -244,8 +240,6 @@ class SchedulerFaultToleranceMixin:
         return ack
 
     def _check_ft_pause_deadline(self: Scheduler) -> None:
-        if not is_fault_tolerance_enabled():
-            return
         deadline = self._ft_pause_deadline
         if deadline is None or time.monotonic() < deadline:
             return

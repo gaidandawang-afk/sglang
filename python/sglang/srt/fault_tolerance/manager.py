@@ -207,7 +207,7 @@ class FaultToleranceManager:
         if st.exited_dp_ranks.intersection(st.expected_dp_ranks()):
             return "retry_requires_all_expected_processes_alive"
         targets = st.expected_dp_ranks()
-        if st.strategy == "pause" and not st.unhealthy_dp_ranks.issuperset(targets):
+        if not st.unhealthy_dp_ranks.issuperset(targets):
             return "retry_requires_all_expected_dp_paused"
 
         return await self._recover(
@@ -220,28 +220,27 @@ class FaultToleranceManager:
         st = self.state
         request_id = uuid.uuid4().hex
         scale_down = command == FT_OPERATION_SCALE_DOWN
-        if st.strategy == "pause":
-            prepare = (
-                FT_OPERATION_SCALE_DOWN_PREPARE
-                if scale_down
-                else FT_OPERATION_RETRY_PREPARE
+        prepare = (
+            FT_OPERATION_SCALE_DOWN_PREPARE
+            if scale_down
+            else FT_OPERATION_RETRY_PREPARE
+        )
+        try:
+            error = await self._send_command_collect(
+                command=prepare,
+                target_ranks=targets,
+                timeout_sec=timeout,
+                request_id=request_id,
+                active_global_rank_mask=(
+                    st.expand_dp_mask_to_global_rank_mask(dp_mask)
+                    if scale_down
+                    else None
+                ),
             )
-            try:
-                error = await self._send_command_collect(
-                    command=prepare,
-                    target_ranks=targets,
-                    timeout_sec=timeout,
-                    request_id=request_id,
-                    active_global_rank_mask=(
-                        st.expand_dp_mask_to_global_rank_mask(dp_mask)
-                        if scale_down
-                        else None
-                    ),
-                )
-            except TimeoutError:
-                return f"{prepare}_timeout"
-            if error:
-                return error
+        except TimeoutError:
+            return f"{prepare}_timeout"
+        if error:
+            return error
         await self._send_command_collect(
             command=command,
             target_ranks=targets,
@@ -412,8 +411,6 @@ class FaultToleranceManager:
         request_id: Optional[str] = None,
     ) -> Optional[str]:
         targets = set(target_ranks)
-        if not targets:
-            return
         request_id = request_id or uuid.uuid4().hex
         pending = PendingFTCommand(
             command=command,
