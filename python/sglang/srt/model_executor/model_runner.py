@@ -57,7 +57,6 @@ from sglang.srt.elastic_ep.elastic_ep import (
     clear_expert_map_inbox,
     clear_recover_cohort,
     cohort_vote_via_store,
-    get_healthy_expert_location_src_rank,
     get_scale_cohort,
     join_faulted_rank_process_groups,
     join_process_groups,
@@ -1362,21 +1361,24 @@ class ModelRunner:
 
     def post_capture_elastic_ep_recover(self):
         join_faulted_rank_process_groups()
+        self._restore_recovered_expert_location()
 
-        global_ep_rank = get_parallel().tp_rank + get_parallel().ep_join_rank_offset
-        broadcast_global_expert_location_metadata(
-            model_config=self.model_config,
-            moe_ep_rank=global_ep_rank,
-            src_rank=get_healthy_expert_location_src_rank(
-                invoked_in_elastic_ep_rejoin_path=True
-            ),
-        )
-        set_global_expert_distribution_recorder(
-            ExpertDistributionRecorder.init_new(
-                get_global_expert_location_metadata(),
-                rank=global_ep_rank,
+    def _restore_recovered_expert_location(self) -> None:
+        # A survivor's map has placeholders for failed ranks. Each rank owns
+        # the only reliable mapping for the weights in its local slots.
+        metadata = get_global_expert_location_metadata()
+        rank = self._elastic_global_rank()
+        mapping = metadata.physical_to_logical_map_cpu
+        local = mapping.chunk(metadata.ep_size, dim=1)[rank].contiguous()
+        merged = torch.cat(get_parallel().world_group.all_gather_object(local), dim=1)
+        metadata.adopt_scaled_in_place(
+            ExpertLocationMetadata.init_by_mapping(
+                self.model_config, merged, moe_ep_rank=rank
             )
         )
+        # Reuse the gatherers whose GPU counters the captured graph writes.
+        self._reinit_expert_distribution_recorder(keep_gatherers=True)
+        self._rearm_eplb_after_elastic_scale()
 
         ElasticEPStateManager.instance().reset()
 
@@ -3025,16 +3027,7 @@ class ModelRunner:
 
     def _finalize_recovered_ep_ranks(self, ranks_to_recover: list[int]) -> None:
         self.forward_pass_id = 0
-        if self.eplb_manager is not None:
-            self.eplb_manager.reset_generator()
-        # Collective, not _lowest_survivor: the rejoining rank elects over WORLD too.
-        self._broadcast_expert_location(
-            get_healthy_expert_location_src_rank(
-                invoked_in_elastic_ep_rejoin_path=False
-            )
-        )
-        self._reinit_expert_distribution_recorder()
-        ElasticEPStateManager.instance().reset()
+        self._restore_recovered_expert_location()
         reset_barriers_after_failure()
         # Every survivor, verbatim: test_elastic_recover.py counts one per survivor.
         logger.info("[Elastic EP] recover ranks %s done", ranks_to_recover)
