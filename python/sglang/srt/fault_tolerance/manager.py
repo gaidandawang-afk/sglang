@@ -11,7 +11,6 @@ from typing import Callable, Dict, List, Optional
 from sglang.srt.elastic_ep.topology import attn_replica_size
 from sglang.srt.fault_tolerance.constants import (
     FT_OPERATION_PAUSE,
-    FT_OPERATION_RETRY,
     FT_OPERATION_RETRY_PREPARE,
     FT_OPERATION_SCALE_DOWN,
     FT_OPERATION_SCALE_DOWN_PREPARE,
@@ -44,11 +43,8 @@ class PendingFTCommand:
     remaining_ranks: set[int]
     future: asyncio.Future
     error: Optional[str] = None
-    pause_acks: set[int] = dataclasses.field(default_factory=set)
 
     def acknowledge(self, rank: int, error: Optional[str]) -> None:
-        if self.command == FT_OPERATION_PAUSE and not error:
-            self.pause_acks.add(rank)
         self.error = self.error or error
         self.remaining_ranks.discard(rank)
         if not self.remaining_ranks and not self.future.done():
@@ -75,7 +71,7 @@ class FaultToleranceManager:
         self._route_dp_mask = self.state.expected_dp_mask.copy()
         self._last_ft_request_id: Optional[str] = None
         self._ft_error: Optional[str] = None
-        self._pausing = False
+        self._recovery_task: Optional[asyncio.Task] = None
 
     def bind_event_loop(self, loop) -> None:
         if self.event_loop is loop:
@@ -88,7 +84,7 @@ class FaultToleranceManager:
 
     @property
     def recovery_in_progress(self) -> bool:
-        return any(not task.done() for task in self.asyncio_tasks)
+        return self._recovery_task is not None and not self._recovery_task.done()
 
     def is_paused_or_recovering(self) -> bool:
         return self.state.cluster_paused or self.recovery_in_progress
@@ -106,7 +102,7 @@ class FaultToleranceManager:
         body = self.state.status_response()
         if self._last_ft_request_id is not None:
             body["last_ft_request_id"] = self._last_ft_request_id
-            if self.recovery_in_progress and not self._pausing:
+            if self.recovery_in_progress:
                 body["ft_state"] = "recovering"
             elif self._ft_error is not None:
                 body["ft_state"] = "failed"
@@ -124,31 +120,22 @@ class FaultToleranceManager:
             st.runtime_active_dp_mask[rank] = active
             self._route_dp_mask[rank] = active
             st.exited_dp_ranks.discard(rank)
-            st.clear_fault(rank)
         if active:
             st.dp_size = max(st.dp_size, end)
 
     def submit(self, request: FaultToleranceApplyRequest) -> tuple[int, dict]:
-        if request.instruction == FT_OPERATION_PAUSE and self.state.strategy != "pause":
-            return 400, {"message": "pause requires the FT pause strategy."}
-        if request.instruction == FT_OPERATION_SCALE_DOWN:
-            if self.state.strategy != "pause":
-                return 400, {"message": "scale_down requires the FT pause strategy."}
-            if any(
-                rank >= self.state.dp_size for rank in request.params.removed_dp_ranks
-            ):
-                return 400, {
-                    "message": "'removed_dp_ranks' contains a rank out of range."
-                }
-        if self.recovery_in_progress:
-            self.event_loop.call_soon(
-                logger.warning,
-                "FT recovery request %s rejected: another recovery %s is in progress",
-                request.request_id,
-                self._last_ft_request_id,
-            )
-        elif request.instruction == FT_OPERATION_PAUSE:
-            st = self.state
+        st = self.state
+        command = request.instruction
+        if (
+            command in (FT_OPERATION_PAUSE, FT_OPERATION_SCALE_DOWN)
+            and st.strategy != "pause"
+        ):
+            return 400, {"message": f"{command} requires the FT pause strategy."}
+        if command == FT_OPERATION_SCALE_DOWN and any(
+            rank >= st.dp_size for rank in request.params.removed_dp_ranks
+        ):
+            return 400, {"message": "'removed_dp_ranks' contains a rank out of range."}
+        if command == FT_OPERATION_PAUSE:
             targets = set(st.expected_dp_ranks()) - st.exited_dp_ranks
             if request.params.target_dp_ranks is not None:
                 requested = set(request.params.target_dp_ranks)
@@ -157,69 +144,67 @@ class FaultToleranceManager:
                         "message": "'target_dp_ranks' must contain only live expected DP ranks."
                     }
                 targets = requested
-            targets -= st.unhealthy_dp_ranks
+            targets -= st.unhealthy_dp_ranks | st.diagnosing_dp_ranks
+
+        if self.recovery_in_progress:
+            logger.warning(
+                "FT request %s rejected: recovery %s is in progress",
+                request.request_id,
+                self._last_ft_request_id,
+            )
+        elif command == FT_OPERATION_PAUSE:
             if targets:
                 st.diagnosing_dp_ranks.update(targets)
-                self._pausing = True
-                self._create_task(self._apply_pause(sorted(targets)))
+                self._create_task(
+                    self.send_to_scheduler(
+                        FaultToleranceCommandReqInput(
+                            command=command,
+                            request_id=request.request_id,
+                            target_ranks=sorted(targets),
+                        )
+                    )
+                )
         else:
-            self._create_task(self._run_submitted_apply(request))
             self._last_ft_request_id = request.request_id
             self._ft_error = None
+            self._recovery_task = self._create_task(self._run_submitted_apply(request))
         return 202, {
             "message": FT_REQUEST_ACCEPTED_MESSAGE,
             "request_id": request.request_id,
         }
 
-    async def _apply_pause(self, targets: List[int]) -> None:
-        try:
-            await self._send_command_collect(
-                command=FT_OPERATION_PAUSE,
-                target_ranks=targets,
-                timeout_sec=get_exec().features.fault_tolerance_timeout,
-            )
-        except TimeoutError:
-            # Pending ranks remain diagnosing. Do not report a pause that never completed.
-            logger.warning(
-                "FT pause still pending on %s", self.state.diagnosing_dp_ranks
-            )
-        finally:
-            self._pausing = False
-
     async def _run_submitted_apply(self, request: FaultToleranceApplyRequest) -> None:
-        timeout = get_exec().features.fault_tolerance_timeout
+        self._ft_error = await self._recover(request)
 
-        if not self.state.has_unresolved_expected_dp_fault():
-            self._ft_error = (
-                f"{request.instruction}_requires_unresolved_expected_dp_fault"
-            )
-            return
-
-        if request.instruction == FT_OPERATION_RETRY:
-            self._ft_error = await self._apply_retry(timeout)
-        elif request.instruction == FT_OPERATION_SCALE_DOWN:
-            self._ft_error = await self._apply_scale_down(
-                request.params.removed_dp_ranks, timeout
-            )
-
-    async def _apply_retry(self, timeout: int) -> Optional[str]:
+    async def _recover(self, request: FaultToleranceApplyRequest) -> Optional[str]:
         st = self.state
-        if st.exited_dp_ranks.intersection(st.expected_dp_ranks()):
-            return "retry_requires_all_expected_processes_alive"
-        targets = st.expected_dp_ranks()
-        if not st.unhealthy_dp_ranks.issuperset(targets):
-            return "retry_requires_all_expected_dp_paused"
-
-        return await self._recover(
-            FT_OPERATION_RETRY, targets, timeout, st.expected_dp_mask
-        )
-
-    async def _recover(
-        self, command: str, targets: List[int], timeout: int, dp_mask: List[bool]
-    ) -> Optional[str]:
-        st = self.state
-        request_id = uuid.uuid4().hex
+        command = request.instruction
         scale_down = command == FT_OPERATION_SCALE_DOWN
+        dp_mask = st.expected_dp_mask.copy()
+        if scale_down:
+            removed = set(request.params.removed_dp_ranks)
+            if not removed:
+                return "scale_down_requires_ranks"
+            if any(not dp_mask[rank] for rank in removed):
+                return "scale_down_requires_expected_ranks"
+            for rank in removed:
+                dp_mask[rank] = False
+
+        targets = [rank for rank, active in enumerate(dp_mask) if active]
+        if not targets:
+            return "cannot_scale_down_all_expected_ranks"
+        required = (
+            "scale_down_requires_remaining"
+            if scale_down
+            else "retry_requires_all_expected"
+        )
+        if st.exited_dp_ranks.intersection(targets):
+            return f"{required}_processes_alive"
+        if not st.unhealthy_dp_ranks.issuperset(targets):
+            return f"{required}_dp_paused"
+
+        timeout = get_exec().features.fault_tolerance_timeout
+        request_id = uuid.uuid4().hex
         prepare = (
             FT_OPERATION_SCALE_DOWN_PREPARE
             if scale_down
@@ -250,39 +235,11 @@ class FaultToleranceManager:
         for rank in targets:
             st.clear_fault(rank)
         await self._publish_route_dp_mask(dp_mask, timeout)
-        return None
-
-    async def _apply_scale_down(self, ranks: List[int], timeout: int) -> Optional[str]:
-        st = self.state
-        requested = set(ranks)
-        if not requested:
-            return "scale_down_requires_ranks"
-        if any(not st.expected_dp_mask[rank] for rank in requested):
-            return "scale_down_requires_expected_ranks"
-
-        # DP ranks that remain active after the scale-down.
-        candidate_dp_mask = [
-            expected and rank not in requested
-            for rank, expected in enumerate(st.expected_dp_mask)
-        ]
-        target_ranks = [rank for rank, active in enumerate(candidate_dp_mask) if active]
-        if not target_ranks:
-            return "cannot_scale_down_all_expected_ranks"
-        if st.exited_dp_ranks.intersection(target_ranks):
-            return "scale_down_requires_remaining_processes_alive"
-        if not st.unhealthy_dp_ranks.issuperset(target_ranks):
-            return "scale_down_requires_remaining_dp_paused"
-
-        # The caller stops the removed DP's old processes before applying.
-        error = await self._recover(
-            FT_OPERATION_SCALE_DOWN, target_ranks, timeout, candidate_dp_mask
-        )
-        if error:
-            return error
-        for rank in requested:
-            st.expected_dp_mask[rank] = False
-            st.clear_fault(rank)
-        self.on_scale_down_committed()
+        if scale_down:
+            for rank in removed:
+                st.expected_dp_mask[rank] = False
+                st.clear_fault(rank)
+            self.on_scale_down_committed()
         return None
 
     def routed_dp_ranks(self, slot_count: int) -> frozenset[int]:
@@ -407,11 +364,10 @@ class FaultToleranceManager:
         command: str,
         target_ranks: List[int],
         timeout_sec: int,
+        request_id: str,
         active_global_rank_mask: Optional[List[bool]] = None,
-        request_id: Optional[str] = None,
     ) -> Optional[str]:
         targets = set(target_ranks)
-        request_id = request_id or uuid.uuid4().hex
         pending = PendingFTCommand(
             command=command,
             remaining_ranks=targets,
@@ -431,10 +387,6 @@ class FaultToleranceManager:
             return await asyncio.wait_for(pending.future, timeout=timeout_sec)
         finally:
             self._pending_commands.pop(request_id, None)
-            # Publish successful pauses together as the wait ends, including on timeout.
-            for rank in pending.pause_acks:
-                if rank in self.state.diagnosing_dp_ranks:
-                    self.state.observe_rank_fault(rank, "FaultTolerancePause")
 
     @staticmethod
     def _failstop(message: str) -> None:

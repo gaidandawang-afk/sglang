@@ -32,7 +32,7 @@ class FaultToleranceState:
         self.exited_dp_ranks: set[int] = set()
         self.unhealthy_dp_ranks: set[int] = set()
         self.diagnosing_dp_ranks: set[int] = set()
-        self.diagnostics: dict[int, dict] = {}
+        self.fault_info_by_rank: dict[int, dict] = {}
 
     @property
     def cluster_paused(self) -> bool:
@@ -62,7 +62,7 @@ class FaultToleranceState:
             status = self._rank_state(rank)
             entry = {"id": rank, "status": status.value}
             if status == RankState.UNHEALTHY:
-                entry.update(self.diagnostics.get(rank, {}))
+                entry.update(self.fault_info_by_rank.get(rank, {}))
             engines.append(entry)
         return {
             "schema_version": 1,
@@ -70,17 +70,10 @@ class FaultToleranceState:
             "engines": engines,
         }
 
-    def has_unresolved_expected_dp_fault(self) -> bool:
-        """Return whether an expected DP is unhealthy or has lost a process."""
-        return bool(
-            self.unhealthy_dp_ranks
-            or self.exited_dp_ranks.intersection(self.expected_dp_ranks())
-        )
-
     def clear_fault(self, rank: int) -> None:
         self.diagnosing_dp_ranks.discard(rank)
         self.unhealthy_dp_ranks.discard(rank)
-        self.diagnostics.pop(rank, None)
+        self.fault_info_by_rank.pop(rank, None)
 
     def observe_rank_fault(
         self, rank: int, message: str = "", mask: list[int] | None = None
@@ -89,6 +82,6 @@ class FaultToleranceState:
             self.diagnosing_dp_ranks.discard(rank)
             self.unhealthy_dp_ranks.add(rank)
             if message:
-                self.diagnostics[rank] = {"fault_info": message}
+                self.fault_info_by_rank[rank] = {"fault_info": message}
                 if mask is not None:
-                    self.diagnostics[rank]["mask"] = mask
+                    self.fault_info_by_rank[rank]["mask"] = mask

@@ -52,7 +52,6 @@ def _ft_dp_rank() -> int:
 class SchedulerFaultToleranceMixin:
     def init_fault_tolerance(self: Scheduler) -> None:
         self._ft_pause_deadline: Optional[float] = None
-        self._ft_pending_pause = None
         self._ft_pause_vote = None
         if (
             is_fault_tolerance_enabled()
@@ -68,45 +67,45 @@ class SchedulerFaultToleranceMixin:
                 dispatch(self)
                 return
             except Exception as exc:
-                send = self.ipc_channels.send_to_tokenizer.send_output
-                rank = _ft_dp_rank()
+                if not isinstance(exc, FaultTolerancePause):
+                    logger.exception("FT scheduler failure")
                 if get_exec().features.fault_tolerance_on_error_strategy == "continue":
                     self._ft_abort_requests()
                     self._ft_discard_steps()
-                    send(FaultToleranceRankFaultOutput(rank=rank, message=str(exc)))
-                    continue
-
-                active_pause = isinstance(exc, FaultTolerancePause)
-                if not active_pause:
-                    send(FaultToleranceRankFaultOutput(rank=rank, diagnosing=True))
-                self._ft_pause(active_pause)
-                if not active_pause:
-                    mask = None
-                    if uses_mooncake_ft_recovery():
-                        state = ElasticEPStateManager.instance()
-                        active = state.active_ranks[: state.effective_ep_size]
-                        mask = (~active.bool()).int().tolist()
-                    send(
+                    self.ipc_channels.send_to_tokenizer.send_output(
                         FaultToleranceRankFaultOutput(
-                            rank=rank, message=str(exc), mask=mask
+                            rank=_ft_dp_rank(), message=type(exc).__name__
                         )
                     )
-                if self._ft_pending_pause is not None:
-                    ack, req = self._ft_pending_pause
-                    self._ft_pending_pause = None
-                    self._ft_pause_vote.requested = False
-                    if ack is not None:
-                        self.send_control_output(ack, req)
+                    continue
+                self._ft_pause(exc)
 
-    def _ft_pause(self: Scheduler, active: bool) -> None:
+    def _ft_pause(self: Scheduler, exc: Exception) -> None:
+        send = self.ipc_channels.send_to_tokenizer.send_output
+        rank = _ft_dp_rank()
+        active = isinstance(exc, FaultTolerancePause)
+        self._ft_pause_vote.requested = False
         if active:
             self.device_module.synchronize()
+        else:
+            send(FaultToleranceRankFaultOutput(rank=rank, diagnosing=True))
         self._ft_abort_requests()
         if active:
             self._ft_discard_steps()
         self.pause_state.pause()
         self._ft_pause_deadline = (
             time.monotonic() + get_exec().features.fault_tolerance_pause_timeout
+        )
+
+        mask = None
+        if not active and uses_mooncake_ft_recovery():
+            state = ElasticEPStateManager.instance()
+            active_ranks = state.active_ranks[: state.effective_ep_size]
+            mask = (~active_ranks.bool()).int().tolist()
+        send(
+            FaultToleranceRankFaultOutput(
+                rank=rank, message=type(exc).__name__, mask=mask
+            )
         )
 
     def _ft_abort_requests(self: Scheduler) -> None:
@@ -171,6 +170,15 @@ class SchedulerFaultToleranceMixin:
         if rank not in recv_req.target_ranks:
             return None
 
+        if recv_req.command == FT_OPERATION_PAUSE:
+            if self._ft_pause_deadline is not None:
+                return None
+            if self.require_mlp_sync and not self.pause_state.paused:
+                self._ft_pause_vote.requested = True
+            else:
+                self._ft_pause(FaultTolerancePause())
+            return None
+
         parallel = get_parallel()
         is_leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
         ack = (
@@ -180,16 +188,6 @@ class SchedulerFaultToleranceMixin:
             if is_leader
             else None
         )
-        if recv_req.command == FT_OPERATION_PAUSE:
-            if self._ft_pause_deadline is not None:
-                return ack
-            if self.require_mlp_sync and not self.pause_state.paused:
-                self._ft_pending_pause = (ack, recv_req)
-                self._ft_pause_vote.requested = True
-                return None
-            self._ft_pause(active=True)
-            return ack
-
         model_runner = self.tp_worker.model_runner
         if recv_req.command in (
             FT_OPERATION_RETRY_PREPARE,
