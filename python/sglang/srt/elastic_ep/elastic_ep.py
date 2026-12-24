@@ -4,6 +4,7 @@ import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, Union
 
 import msgspec
@@ -11,6 +12,10 @@ import torch
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.utils import get_global_tcp_store
+from sglang.srt.fault_tolerance.utils import (
+    is_fault_tolerance_enabled,
+    poll_ft_rank_faults,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -223,6 +228,13 @@ class ElasticEPStateManager:
             elif get_exec().moe.moe_a2a_backend == "mooncake":
                 cls._on_scale = cls._on_scale_mooncake
                 cls._poll_faults = cls._poll_faults_mooncake
+
+            if (
+                is_fault_tolerance_enabled()
+                and get_exec().features.fault_tolerance_on_error_strategy == "pause"
+                and (buffer_cls := _get_elastic_buffer_cls()) is not None
+            ):
+                cls._poll_faults = partial(poll_ft_rank_faults, inst, buffer_cls)
 
             inst.ep_join_rank_offset = get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_joiner:
@@ -950,7 +962,7 @@ def retire_barrier_consume(state: _BarrierHandle) -> None:
         state.consume()
 
 
-def _get_retire_buffer_cls():
+def _get_elastic_buffer_cls():
     backend = get_exec().moe.moe_a2a_backend
     if backend == "nixl":
         from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
@@ -968,7 +980,7 @@ def _pre_a2a_retire(retiree_global_ranks: List[int]) -> None:
     """Disconnect survivor peers before retiring the old cohort."""
     if not torch.distributed.is_initialized():
         return
-    buffer = _get_retire_buffer_cls()
+    buffer = _get_elastic_buffer_cls()
     if buffer is not None and buffer._state().buffer is not None:
         buffer.on_retire(retiree_global_ranks)
 
@@ -976,7 +988,7 @@ def _pre_a2a_retire(retiree_global_ranks: List[int]) -> None:
 def a2a_retire_barrier_post() -> _BarrierHandle:
     """The a2a retire barrier; same handle contract as ``retire_barrier_post``."""
     # Keyed off the backend, not the lazily built buffer: skipping must be cohort-wide.
-    if not torch.distributed.is_initialized() or _get_retire_buffer_cls() is None:
+    if not torch.distributed.is_initialized() or _get_elastic_buffer_cls() is None:
         return BARRIER_SKIP
     return _post_retire_barrier("nixl")
 

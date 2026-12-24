@@ -112,10 +112,7 @@ from sglang.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
-from sglang.srt.fault_tolerance.utils import (
-    is_fault_tolerance_enabled,
-    uses_mooncake_ft_recovery,
-)
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
@@ -3178,7 +3175,7 @@ class ModelRunner:
         return output
 
     def update_fault_tolerance_active_ranks(
-        self, active_mask: Optional[list[bool]], request_id: str
+        self, active_mask: Optional[list[bool]]
     ) -> None:
         """Restore the last rank mask or write the candidate for FT scale-down."""
         state = ElasticEPStateManager.instance()
@@ -3191,14 +3188,6 @@ class ModelRunner:
             )
         state.active_ranks.copy_(active_ranks)
         state.active_ranks_cpu.copy_(active_ranks.detach().cpu())
-        if uses_mooncake_ft_recovery():
-            from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
-
-            EPBuffer.reset_for_recovery(
-                state.active_ranks_cpu,
-                request_id,
-                get_exec().features.fault_tolerance_timeout,
-            )
 
     def update_model_fields(
         self,

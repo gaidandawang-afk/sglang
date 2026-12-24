@@ -11,6 +11,7 @@ class RetryParams(BaseModel):
 
 
 class PauseParams(BaseModel):
+    # Let the orchestrator exclude unreachable DPs not yet reported dead.
     target_dp_ranks: list[DPRank] | None = Field(default=None, min_length=1)
 
 

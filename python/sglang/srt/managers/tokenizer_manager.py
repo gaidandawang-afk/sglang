@@ -1214,7 +1214,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Scheduler commands reuse the primary DPC and its scheduler connections.
         self.fault_tolerance = FaultToleranceManager(
             send_to_scheduler=self._async_dispatch_to_scheduler,
-            on_scale_down_committed=self._commit_ft_scale_down,
+            on_scale_down_committed=self._update_ft_control_fan_out,
         )
 
     def init_request_logging_and_dumping(self):
@@ -6019,8 +6019,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             self._dispatch_to_scheduler(ranks)
 
-    def _commit_ft_scale_down(self) -> None:
-        self.update_control_communicator_fan_out(self.elastic_worker_count)
+    def _update_ft_control_fan_out(self) -> None:
+        self._set_control_communicator_fan_out(
+            self.fault_tolerance.routed_dp_ranks(self.elastic_worker_count)
+        )
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -6319,7 +6321,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def _update_ft_routes(self, active_ranks: Optional[ActiveRanksOutput]):
         if active_ranks is not None:
-            self.update_control_communicator_fan_out(self.elastic_worker_count)
+            self._update_ft_control_fan_out()
             self._dispatch_to_scheduler(active_ranks)
 
     def _handle_open_session_req_output(self, recv_obj):

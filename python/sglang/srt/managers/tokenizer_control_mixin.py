@@ -7,7 +7,7 @@ import hashlib
 import logging
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Collection, Dict, List, Literal, Optional, Tuple
 
 import fastapi
 
@@ -262,10 +262,17 @@ class TokenizerControlMixin:
     ):
         """``keep_scale_fan_out``: leave scale_elastic_ep wide, as it still needs the
         retirees' acks while every other control call stops waiting on them."""
-        live_senders = range(worker_count)
-        if self.fault_tolerance is not None:
-            live_senders = self.fault_tolerance.routed_dp_ranks(worker_count)
-            worker_count = len(live_senders)
+        self._set_control_communicator_fan_out(
+            range(worker_count), keep_scale_fan_out=keep_scale_fan_out
+        )
+
+    def _set_control_communicator_fan_out(
+        self: TokenizerManager,
+        live_senders: Collection[int],
+        *,
+        keep_scale_fan_out: bool = False,
+    ):
+        worker_count = len(live_senders)
         primary_group_control = (
             get_parallel().attn_dp_enabled and not is_control_broadcast_local()
         )

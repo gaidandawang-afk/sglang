@@ -20,11 +20,8 @@ from sglang.srt.fault_tolerance.constants import (
     FT_OPERATION_SCALE_DOWN,
     FT_OPERATION_SCALE_DOWN_PREPARE,
 )
-from sglang.srt.fault_tolerance.pause import FaultTolerancePause, PauseVote
-from sglang.srt.fault_tolerance.utils import (
-    is_fault_tolerance_enabled,
-    uses_mooncake_ft_recovery,
-)
+from sglang.srt.fault_tolerance.pause import FaultTolerancePause
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ElasticScaleUpdateReq,
@@ -52,12 +49,26 @@ def _ft_dp_rank() -> int:
 class SchedulerFaultToleranceMixin:
     def init_fault_tolerance(self: Scheduler) -> None:
         self._ft_pause_deadline: Optional[float] = None
-        self._ft_pause_vote = None
+        self._ft_pause_vote: Optional[bool] = None
         if (
             is_fault_tolerance_enabled()
             and get_exec().features.fault_tolerance_on_error_strategy == "pause"
         ):
-            self._ft_pause_vote = PauseVote()
+            self._ft_pause_vote = False
+
+    def _ft_pause_vote_callbacks(self) -> dict:
+        if self._ft_pause_vote is None:
+            return {}
+
+        def on_vote(word):
+            voted = word.local if word.words is None else word.words.any()
+            if voted:
+                raise FaultTolerancePause()
+
+        return dict(
+            get_extension_word=lambda batch: int(self._ft_pause_vote),
+            on_extension_word=on_vote,
+        )
 
     def _run_event_loop_fault_tolerance(
         self: Scheduler, dispatch: Callable[[Scheduler], None]
@@ -84,21 +95,23 @@ class SchedulerFaultToleranceMixin:
         send = self.ipc_channels.send_to_tokenizer.send_output
         rank = _ft_dp_rank()
         active = isinstance(exc, FaultTolerancePause)
-        self._ft_pause_vote.requested = False
+        self._ft_pause_vote = False
         if active:
             self.device_module.synchronize()
         else:
             send(FaultToleranceRankFaultOutput(rank=rank, diagnosing=True))
         self._ft_abort_requests()
-        if active:
-            self._ft_discard_steps()
         self.pause_state.pause()
         self._ft_pause_deadline = (
             time.monotonic() + get_exec().features.fault_tolerance_pause_timeout
         )
 
         mask = None
-        if not active and uses_mooncake_ft_recovery():
+        if (
+            not active
+            and get_exec().moe.moe_a2a_backend == "mooncake"
+            and get_exec().moe.elastic_ep_backend == "mooncake"
+        ):
             state = ElasticEPStateManager.instance()
             active_ranks = state.active_ranks[: state.effective_ep_size]
             mask = (~active_ranks.bool()).int().tolist()
@@ -174,7 +187,7 @@ class SchedulerFaultToleranceMixin:
             if self._ft_pause_deadline is not None:
                 return None
             if self.require_mlp_sync and not self.pause_state.paused:
-                self._ft_pause_vote.requested = True
+                self._ft_pause_vote = True
             else:
                 self._ft_pause(FaultTolerancePause())
             return None
@@ -202,10 +215,8 @@ class SchedulerFaultToleranceMixin:
             try:
                 if recv_req.command == FT_OPERATION_RETRY_PREPARE:
                     self._ft_discard_steps()
-                model_runner.update_fault_tolerance_active_ranks(
-                    recv_req.active_mask, recv_req.request_id
-                )
-            except (RuntimeError, TimeoutError) as exc:
+                model_runner.update_fault_tolerance_active_ranks(recv_req.active_mask)
+            except RuntimeError as exc:
                 logger.exception("FT %s failed", recv_req.command)
                 if ack is not None:
                     ack.error = f"{recv_req.command}_failed: {exc}"

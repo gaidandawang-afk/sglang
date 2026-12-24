@@ -18,7 +18,6 @@ from sglang.srt.elastic_ep.elastic_ep import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.fault_tolerance.utils import uses_mooncake_ft_recovery
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
@@ -216,37 +215,10 @@ class EPBuffer:
         """The already-created buffer (elastic-EP membership refresh)."""
         return cls._state().buffer
 
-    @classmethod
-    def reset_for_recovery(cls, active_ranks_cpu, request_id: str, timeout: float):
-        """Reset communication state on the surviving physical EP ranks."""
-        from torch.distributed.elastic.utils.store import barrier
-
-        state = cls._state()
-        store = get_global_tcp_store()
-        active = active_ranks_cpu.tolist()
-        participants = sum(active)
-        # No peer may still be writing the previous dispatch or combine.
-        torch.cuda.synchronize()
-        barrier(store, participants, f"ft/{request_id}/drained", timeout)
-        if state.buffer is not None:
-            buffer = state.buffer
-            buffer.get_local_buffer_tensor(
-                dtype=torch.int8, use_rdma_buffer=True
-            ).zero_()
-            torch.cuda.synchronize()
-            buffer.clean_mask_buffer()
-            # clean_mask_buffer reactivates every connected peer, including holes.
-            for rank in range(state.connected_ep_size):
-                if not active[rank]:
-                    buffer.update_mask_buffer(rank, True)
-            torch.cuda.synchronize()
-        # A fast peer must not write the next batch while another is clearing.
-        barrier(store, participants, f"ft/{request_id}/ready", timeout)
-
     @staticmethod
     def is_elastic_ep_enabled() -> bool:
         parallel = get_parallel()
-        return uses_mooncake_ft_recovery() or should_use_elastic_mooncake_ep(
+        return should_use_elastic_mooncake_ep(
             max_ep_size=parallel.max_ep_size,
             elastic_ep_initial_size=parallel.elastic_ep_initial_size,
             tp_size=parallel.tp_size,
@@ -256,11 +228,6 @@ class EPBuffer:
     def on_scale(cls, from_ep_size: int, to_ep_size: int) -> None:
         """Record the scale target; connections are opened lazily on use."""
         state = cls._state()
-        if to_ep_size < from_ep_size:
-            if not uses_mooncake_ft_recovery():
-                raise RuntimeError("Mooncake EP Buffer does not support scale-down.")
-            cls._disconnect_ranks(state, list(range(to_ep_size, from_ep_size)))
-            state.connected_ep_size = to_ep_size
         state.scale_to = to_ep_size
         if not state.reuse_graphs:
             state.dispatch_ep_size = to_ep_size
@@ -430,7 +397,6 @@ class EPBuffer:
             state.buffer = Buffer.create_elastic(
                 rank=global_rank,
                 tcp_store_group=tcp_store,
-                **({"timeout_ms": 10_000} if uses_mooncake_ft_recovery() else {}),
             )
             state.buffer.update_memory_buffers(
                 num_ranks=capacity,

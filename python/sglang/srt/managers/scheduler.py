@@ -3317,7 +3317,7 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
-            ft_pause_vote=self._ft_pause_vote,
+            **self._ft_pause_vote_callbacks(),
             **self.gc_controller.full_gc_vote_callbacks(),
             **self.profiler_manager.dp_decode_hold_callbacks(),
             **self._dp_drain_column_callbacks(),

@@ -20,8 +20,6 @@ def test_prepare_installs_mask_without_resuming():
         ):
             ack = scheduler.handle_fault_tolerance_command(req)
     runner = scheduler.tp_worker.model_runner
-    runner.update_fault_tolerance_active_ranks.assert_called_once_with(
-        req.active_mask, "scale"
-    )
+    runner.update_fault_tolerance_active_ranks.assert_called_once_with(req.active_mask)
     scheduler.pause_state.resume.assert_not_called()
     assert ack.rank == 0 and ack.error is None
