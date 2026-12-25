@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import time
 from enum import Enum
 from typing import Any, Dict, List
 
 from sglang.srt.elastic_ep.topology import physical_ep_size_to_dp_size
+
+WATCHDOG_HEARTBEAT_TIMEOUT = 60.0
 
 
 class RankState(str, Enum):
     HEALTHY = "healthy"
     DIAGNOSING = "diagnosing"
     UNHEALTHY = "unhealthy"
+    UNREACHABLE = "unreachable"
     DEAD = "dead"
 
 
@@ -33,6 +37,7 @@ class FaultToleranceState:
         self.unhealthy_dp_ranks: set[int] = set()
         self.diagnosing_dp_ranks: set[int] = set()
         self.fault_info_by_rank: dict[int, dict] = {}
+        self._watchdog_heartbeats: dict[int, tuple[float, list[int]]] = {}
 
     @property
     def cluster_paused(self) -> bool:
@@ -47,19 +52,33 @@ class FaultToleranceState:
     def expected_dp_ranks(self) -> List[int]:
         return [rank for rank, expected in enumerate(self.expected_dp_mask) if expected]
 
-    def _rank_state(self, rank: int) -> RankState:
+    def observe_watchdog_heartbeat(
+        self, first_global_rank: int, dp_ranks: list[int]
+    ) -> None:
+        self._watchdog_heartbeats[first_global_rank] = (time.monotonic(), dp_ranks)
+
+    def _rank_state(self, rank: int, unreachable: set[int]) -> RankState:
         if not self.expected_dp_mask[rank] or rank in self.exited_dp_ranks:
             return RankState.DEAD
         if rank in self.diagnosing_dp_ranks:
             return RankState.DIAGNOSING
         if rank in self.unhealthy_dp_ranks:
             return RankState.UNHEALTHY
+        if rank in unreachable:
+            return RankState.UNREACHABLE
         return RankState.HEALTHY
 
     def status_response(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        unreachable = {
+            rank
+            for seen, ranks in self._watchdog_heartbeats.values()
+            if now - seen >= WATCHDOG_HEARTBEAT_TIMEOUT
+            for rank in ranks
+        }
         engines = []
         for rank in range(self.dp_size):
-            status = self._rank_state(rank)
+            status = self._rank_state(rank, unreachable)
             entry = {"id": rank, "status": status.value}
             if status == RankState.UNHEALTHY:
                 entry.update(self.fault_info_by_rank.get(rank, {}))

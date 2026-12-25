@@ -2829,6 +2829,11 @@ class FaultToleranceDPExitOutput(BaseReq, kw_only=True):
     dp_rank: int
 
 
+class FaultToleranceWatchdogHeartbeatOutput(BaseReq, kw_only=True):
+    first_global_rank: int
+    dp_ranks: List[int]
+
+
 class FaultToleranceDPRecoveredOutput(BaseReq, kw_only=True):
     dp_ranks: List[int]
 

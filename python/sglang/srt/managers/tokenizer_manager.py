@@ -138,6 +138,7 @@ from sglang.srt.managers.io_struct import (
     EncoderDispatchErrorReq,
     FaultToleranceDPExitOutput,
     FaultToleranceDPRecoveredOutput,
+    FaultToleranceWatchdogHeartbeatOutput,
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
@@ -4743,6 +4744,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),
             ):
                 await self._handle_batch_output(recv_obj)
+            elif isinstance(recv_obj, FaultToleranceWatchdogHeartbeatOutput):
+                # Watchdog reachability does not indicate inference progress.
+                self.fault_tolerance.state.observe_watchdog_heartbeat(
+                    recv_obj.first_global_rank, recv_obj.dp_ranks
+                )
+                continue
             else:
                 self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = real_time()

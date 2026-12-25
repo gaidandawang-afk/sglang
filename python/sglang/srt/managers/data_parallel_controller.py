@@ -261,6 +261,7 @@ class DataParallelController:
         self.local_kv_hint_sources = []
         self.local_kv_event_sources = []
         self.scheduler_process_dp_ranks: list[int] = []
+        self.scheduler_process_global_ranks: list[int] = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
@@ -287,6 +288,8 @@ class DataParallelController:
             self._scheduler_watchdog = DPCFaultToleranceWatchdog(
                 context=self.context,
                 tokenizer_endpoint=ft_tokenizer_endpoint,
+                # Elastic joiners can reuse a launch-local node_rank.
+                first_global_rank=min(self.scheduler_process_global_ranks),
                 processes=self.scheduler_procs,
                 process_dp_ranks=self.scheduler_process_dp_ranks,
             )
@@ -900,6 +903,7 @@ class DataParallelController:
                         self.scheduler_procs.append(proc)
                 if is_fault_tolerance_enabled():
                     self.scheduler_process_dp_ranks.append(display_dp_rank)
+                    self.scheduler_process_global_ranks.append(display_tp_rank)
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading

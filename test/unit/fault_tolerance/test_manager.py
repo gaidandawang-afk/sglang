@@ -1,6 +1,7 @@
 import asyncio
 from unittest.mock import Mock
 
+from sglang.srt.fault_tolerance import ft_state
 from sglang.srt.fault_tolerance.manager import FaultToleranceManager as Manager
 from sglang.srt.managers import io_struct as io
 from sglang.srt.runtime_context import get_context
@@ -38,3 +39,29 @@ def test_scale_down_commits_only_after_route_ack():
     with get_context().override_server_args(tp_size=2, attn_dp_size=2):
         ft = Manager(send_to_scheduler=send, on_scale_down_committed=Mock())
         asyncio.run(recover())
+
+
+def test_watchdog_timeout_only_changes_status(monkeypatch):
+    clock = Mock()
+    monkeypatch.setattr(ft_state, "time", clock)
+    with get_context().override_server_args(tp_size=4, attn_dp_size=4):
+        ft = Manager(send_to_scheduler=Mock(), on_scale_down_committed=Mock())
+
+        def statuses():
+            return [e["status"] for e in ft.status()[1]["engines"]]
+
+        clock.monotonic.return_value = 0
+        ft.state.observe_watchdog_heartbeat(1, [1, 2, 3])
+        clock.monotonic.return_value = 59
+        assert statuses() == ["healthy"] * 4
+        clock.monotonic.return_value = 60
+        assert statuses() == ["healthy"] + ["unreachable"] * 3
+        assert ft.routed_dp_ranks(4) == {0, 1, 2, 3}
+        assert ft.admission_error(1) is None
+        ft.state.diagnosing_dp_ranks.add(1)
+        ft.state.unhealthy_dp_ranks.add(2)
+        ft.state.exited_dp_ranks.add(3)
+        assert statuses() == ["healthy", "diagnosing", "unhealthy", "dead"]
+        ft.state.clear_fault(1)
+        ft.state.observe_watchdog_heartbeat(1, [1, 2, 3])
+        assert statuses() == ["healthy", "healthy", "unhealthy", "dead"]
