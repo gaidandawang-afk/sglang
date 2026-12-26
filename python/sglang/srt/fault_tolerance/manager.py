@@ -1,0 +1,352 @@
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import logging
+import os
+import traceback
+import uuid
+from typing import Callable, Dict, List, Optional
+
+from sglang.srt.fault_tolerance.constants import (
+    FT_OPERATION_PAUSE,
+    FT_OPERATION_RETRY_PREPARE,
+    FT_OPERATION_SCALE_DOWN,
+    FT_OPERATION_SCALE_DOWN_PREPARE,
+)
+from sglang.srt.fault_tolerance.ft_state import FaultToleranceState
+from sglang.srt.fault_tolerance.protocol import FaultToleranceApplyRequest
+from sglang.srt.managers.io_struct import (
+    ActiveRanksOutput,
+    FaultToleranceCommandReqInput,
+    FaultToleranceCommandReqOutput,
+    FaultToleranceDPExitOutput,
+    FaultToleranceRankFaultOutput,
+    RouteUpdateAckOutput,
+)
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils.common import TypeBasedDispatcher
+
+logger = logging.getLogger(__name__)
+
+FT_REQUEST_ACCEPTED_MESSAGE = (
+    "Request accepted; poll /v1/fault_tolerance/status for updates."
+)
+
+
+@dataclasses.dataclass
+class PendingFTCommand:
+    command: str
+    remaining_ranks: set[int]
+    future: asyncio.Future
+    error: Optional[str] = None
+
+    def acknowledge(self, rank: int, error: Optional[str]) -> None:
+        self.error = self.error or error
+        self.remaining_ranks.discard(rank)
+        if not self.remaining_ranks and not self.future.done():
+            self.future.set_result(self.error)
+
+
+class FaultToleranceManager:
+    def __init__(
+        self,
+        *,
+        send_to_scheduler,
+        get_dp_size: Callable[[], int],
+        on_scale_down_committed: Callable[[], None],
+    ):
+        self.send_to_scheduler = send_to_scheduler
+        self._get_dp_size = get_dp_size
+        self.on_scale_down_committed = on_scale_down_committed
+        self.state = FaultToleranceState(
+            dp_size=get_dp_size(),
+            strategy=get_exec().features.fault_tolerance_on_error_strategy,
+        )
+        self.event_loop = None
+        self.asyncio_tasks: set[asyncio.Task] = set()
+        self._pending_commands: Dict[str, PendingFTCommand] = {}
+        self._pending_active_rank_updates: Dict[str, asyncio.Future] = {}
+        self._route_dp_mask = self.state.expected_dp_mask.copy()
+        self._last_ft_request_id: Optional[str] = None
+        self._ft_error: Optional[str] = None
+        self._recovery_task: Optional[asyncio.Task] = None
+
+    def bind_event_loop(self, loop) -> None:
+        if self.event_loop is loop:
+            return
+        if self.event_loop is not None:
+            raise RuntimeError(
+                "fault tolerance manager is already bound to an event loop"
+            )
+        self.event_loop = loop
+
+    @property
+    def recovery_in_progress(self) -> bool:
+        return self._recovery_task is not None and not self._recovery_task.done()
+
+    def is_paused_or_recovering(self) -> bool:
+        return self.state.cluster_paused or self.recovery_in_progress
+
+    def init_request_dispatcher(self) -> TypeBasedDispatcher:
+        return TypeBasedDispatcher(
+            [
+                (RouteUpdateAckOutput, self.handle_route_update_ack),
+                (FaultToleranceCommandReqOutput, self.handle_command_output),
+                (FaultToleranceRankFaultOutput, self.handle_rank_fault),
+            ]
+        )
+
+    def status(self) -> tuple[int, dict]:
+        body = self.state.status_response(self._get_dp_size())
+        if self._last_ft_request_id is not None:
+            body["last_ft_request_id"] = self._last_ft_request_id
+            if self.recovery_in_progress:
+                body["ft_state"] = "recovering"
+            elif self._ft_error is not None:
+                body["ft_state"] = "failed"
+                body["ft_error"] = self._ft_error
+        return 200, body
+
+    def submit(self, request: FaultToleranceApplyRequest) -> tuple[int, dict]:
+        st = self.state
+        command = request.instruction
+        if (
+            command in (FT_OPERATION_PAUSE, FT_OPERATION_SCALE_DOWN)
+            and st.strategy != "pause"
+        ):
+            return 400, {"message": f"{command} requires the FT pause strategy."}
+        if command == FT_OPERATION_SCALE_DOWN and any(
+            rank >= self._get_dp_size() for rank in request.params.removed_dp_ranks
+        ):
+            return 400, {"message": "'removed_dp_ranks' contains a rank out of range."}
+        if command == FT_OPERATION_PAUSE:
+            targets = set(st.expected_dp_ranks()) - st.exited_dp_ranks
+            if request.params.target_dp_ranks is not None:
+                requested = set(request.params.target_dp_ranks)
+                if not requested.issubset(targets):
+                    return 400, {
+                        "message": "'target_dp_ranks' must contain only live expected DP ranks."
+                    }
+                targets = requested
+            targets -= st.unhealthy_dp_ranks | st.diagnosing_dp_ranks
+
+        if self.recovery_in_progress:
+            logger.warning(
+                "FT request %s rejected: recovery %s is in progress",
+                request.request_id,
+                self._last_ft_request_id,
+            )
+        elif command == FT_OPERATION_PAUSE:
+            if targets:
+                st.diagnosing_dp_ranks.update(targets)
+                self._create_task(
+                    self.send_to_scheduler(
+                        FaultToleranceCommandReqInput(
+                            command=command,
+                            request_id=request.request_id,
+                            target_ranks=sorted(targets),
+                        )
+                    )
+                )
+        else:
+            self._last_ft_request_id = request.request_id
+            self._ft_error = None
+            self._recovery_task = self._create_task(self._run_submitted_apply(request))
+        return 202, {
+            "message": FT_REQUEST_ACCEPTED_MESSAGE,
+            "request_id": request.request_id,
+        }
+
+    async def _run_submitted_apply(self, request: FaultToleranceApplyRequest) -> None:
+        self._ft_error = await self._recover(request)
+
+    async def _recover(self, request: FaultToleranceApplyRequest) -> Optional[str]:
+        st = self.state
+        command = request.instruction
+        scale_down = command == FT_OPERATION_SCALE_DOWN
+        dp_mask = st.expected_dp_mask.copy()
+        if scale_down:
+            removed = set(request.params.removed_dp_ranks)
+            if not removed:
+                return "scale_down_requires_ranks"
+            if any(not dp_mask[rank] for rank in removed):
+                return "scale_down_requires_expected_ranks"
+            for rank in removed:
+                dp_mask[rank] = False
+
+        targets = [rank for rank, active in enumerate(dp_mask) if active]
+        if not targets:
+            return "cannot_scale_down_all_expected_ranks"
+        required = (
+            "scale_down_requires_remaining"
+            if scale_down
+            else "retry_requires_all_expected"
+        )
+        if st.exited_dp_ranks.intersection(targets):
+            return f"{required}_processes_alive"
+        if not st.unhealthy_dp_ranks.issuperset(targets):
+            return f"{required}_dp_paused"
+
+        timeout = get_exec().features.fault_tolerance_timeout
+        request_id = uuid.uuid4().hex
+        prepare = (
+            FT_OPERATION_SCALE_DOWN_PREPARE
+            if scale_down
+            else FT_OPERATION_RETRY_PREPARE
+        )
+        try:
+            error = await self._send_command_collect(
+                command=prepare,
+                target_ranks=targets,
+                timeout_sec=timeout,
+                request_id=request_id,
+            )
+        except TimeoutError:
+            return f"{prepare}_timeout"
+        if error:
+            return error
+        await self._send_command_collect(
+            command=command,
+            target_ranks=targets,
+            timeout_sec=timeout,
+            request_id=request_id,
+        )
+        for rank in targets:
+            st.clear_fault(rank)
+        await self._publish_route_dp_mask(dp_mask, timeout)
+        if scale_down:
+            for rank in removed:
+                st.expected_dp_mask[rank] = False
+                st.clear_fault(rank)
+            self.on_scale_down_committed()
+        return None
+
+    def routed_dp_ranks(self) -> frozenset[int]:
+        return frozenset(
+            rank
+            for rank, active in enumerate(self._route_dp_mask[: self._get_dp_size()])
+            if active
+        )
+
+    def admission_error(self, routed_dp_rank: Optional[int]) -> Optional[str]:
+        if routed_dp_rank is not None and not self._route_dp_mask[routed_dp_rank]:
+            return f"routed_dp_rank={routed_dp_rank} is not active"
+        if self.is_paused_or_recovering() or not any(self._route_dp_mask):
+            return "fault_tolerance_paused"
+        return None
+
+    def _route_dp_update(
+        self, route_dp_mask: List[bool]
+    ) -> Optional[ActiveRanksOutput]:
+        # Cache a changed route mask and return the update for TokenizerManager.
+        if route_dp_mask == self._route_dp_mask:
+            return None
+        self._route_dp_mask = list(route_dp_mask)
+        return ActiveRanksOutput(status=route_dp_mask)
+
+    def _update_route_after_observation(self) -> Optional[ActiveRanksOutput]:
+        st = self.state
+        return self._route_dp_update(
+            [
+                expected and dp_rank not in st.exited_dp_ranks
+                for dp_rank, expected in enumerate(st.expected_dp_mask)
+            ]
+        )
+
+    def observe_dp_exit(
+        self, event: FaultToleranceDPExitOutput
+    ) -> Optional[ActiveRanksOutput]:
+        self.state.exited_dp_ranks.add(event.dp_rank)
+        return self._update_route_after_observation()
+
+    def handle_command_output(self, output: FaultToleranceCommandReqOutput) -> None:
+        pending = self._pending_commands.get(output.request_id)
+        if (
+            pending is None
+            or pending.command != output.command
+            or output.rank not in pending.remaining_ranks
+        ):
+            return
+        pending.acknowledge(output.rank, output.error)
+
+    def handle_route_update_ack(self, output: RouteUpdateAckOutput) -> None:
+        future = self._pending_active_rank_updates.get(output.request_id)
+        if future is None or future.done():
+            return
+        future.set_result(None)
+
+    def handle_rank_fault(self, event: FaultToleranceRankFaultOutput) -> None:
+        if event.diagnosing:
+            if self.state.expected_dp_mask[event.rank]:
+                self.state.diagnosing_dp_ranks.add(event.rank)
+            return
+        self.state.observe_rank_fault(event.rank, event.message, event.mask)
+        logger.warning(
+            "FT observed scheduler exception on rank %s: %s", event.rank, event.message
+        )
+
+    def _create_task(self, coro):
+        if self.event_loop is None:
+            coro.close()
+            raise RuntimeError("fault tolerance manager has no bound event loop")
+        task = self.event_loop.create_task(self._fatal_task_wrapper(coro))
+        self.asyncio_tasks.add(task)
+        task.add_done_callback(self.asyncio_tasks.discard)
+        return task
+
+    async def _fatal_task_wrapper(self, coro):
+        try:
+            await coro
+        except Exception:
+            self._failstop(
+                f"FaultToleranceManager hit an exception: {traceback.format_exc()}"
+            )
+
+    async def _publish_route_dp_mask(
+        self, route_dp_mask: List[bool], timeout_sec: int
+    ) -> None:
+        request_id = uuid.uuid4().hex
+        future = self.event_loop.create_future()
+        self._pending_active_rank_updates[request_id] = future
+        try:
+            await self.send_to_scheduler(
+                ActiveRanksOutput(status=list(route_dp_mask), request_id=request_id)
+            )
+            await asyncio.wait_for(future, timeout=timeout_sec)
+            self._route_dp_mask = list(route_dp_mask)
+        finally:
+            self._pending_active_rank_updates.pop(request_id, None)
+
+    async def _send_command_collect(
+        self,
+        *,
+        command: str,
+        target_ranks: List[int],
+        timeout_sec: int,
+        request_id: str,
+    ) -> Optional[str]:
+        targets = set(target_ranks)
+        pending = PendingFTCommand(
+            command=command,
+            remaining_ranks=targets,
+            future=self.event_loop.create_future(),
+        )
+        self._pending_commands[request_id] = pending
+        req = FaultToleranceCommandReqInput(
+            request_id=request_id,
+            command=command,
+            target_ranks=sorted(targets),
+        )
+        try:
+            await self.send_to_scheduler(req)
+            return await asyncio.wait_for(pending.future, timeout=timeout_sec)
+        finally:
+            self._pending_commands.pop(request_id, None)
+
+    @staticmethod
+    def _failstop(message: str) -> None:
+        logger.error(message)
+        kill_process_tree(os.getpid(), include_parent=True)
+        raise RuntimeError(message)
