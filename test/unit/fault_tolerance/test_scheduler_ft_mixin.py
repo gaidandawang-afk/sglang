@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from sglang.srt.elastic_ep import elastic_ep
 from sglang.srt.managers import scheduler_ft_mixin as ft
 from sglang.srt.managers.scheduler_components import dp_attn
 from sglang.srt.managers.scheduler_components.dp_attn import DPExtensionWord
@@ -78,3 +79,17 @@ def test_ft_keeps_gather_width_only_for_masked_tail(monkeypatch):
     with get_context().override_server_args(tp_size=3, attn_dp_size=3):
         with pytest.raises(RuntimeError, match="exceeds WORLD size"):
             width()
+
+
+@pytest.mark.parametrize("removed", [1, 2])
+def test_fixed_nixl_scale_down_masks_peer_before_dispatch(monkeypatch, removed):
+    active = torch.ones(3, dtype=torch.int32)
+    active[removed] = 0
+    state = SimpleNamespace(
+        has_scaled=False, effective_ep_size=3, active_ranks_cpu=active
+    )
+    monkeypatch.setattr(ft.ElasticEPStateManager, "_instance", state)
+    backend = Mock()
+    monkeypatch.setattr(elastic_ep, "_get_retire_buffer_cls", lambda: backend)
+    elastic_ep.mask_inactive_ep_peers()
+    backend._mask_unwired.assert_called_once_with(backend._state(), [removed])

@@ -978,8 +978,6 @@ def _get_retire_buffer_cls():
 
 def mask_inactive_ep_peers() -> None:
     """Skip failed peers in the existing dispatch buffer without retiring EP slots."""
-    if not ElasticEPStateManager.instance().has_scaled:
-        return
     buffer_cls = _get_retire_buffer_cls()
     if buffer_cls is not None and (state := buffer_cls._state()).buffer is not None:
         buffer_cls._mask_unwired(
