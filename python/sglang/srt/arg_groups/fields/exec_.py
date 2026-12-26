@@ -78,7 +78,8 @@ class ExecFeatures(msgspec.Struct):
     ] = False
     fault_tolerance_on_error_strategy: A[
         Literal["pause", "continue"],
-        "Fault-tolerance strategy for scheduler exceptions.",
+        "Fault-tolerance strategy for scheduler exceptions. Use 'pause' for Elastic EP "
+        "scaling. 'continue' requires a fixed EP size.",
     ] = "pause"
     fault_tolerance_timeout: A[
         int,

@@ -8,6 +8,7 @@ import traceback
 import uuid
 from typing import Callable, Dict, List, Optional
 
+from sglang.srt.elastic_ep.topology import attn_replica_size
 from sglang.srt.fault_tolerance.constants import (
     FT_OPERATION_PAUSE,
     FT_OPERATION_RETRY_PREPARE,
@@ -18,13 +19,14 @@ from sglang.srt.fault_tolerance.ft_state import FaultToleranceState
 from sglang.srt.fault_tolerance.protocol import FaultToleranceApplyRequest
 from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
+    ElasticScaleUpdateReq,
     FaultToleranceCommandReqInput,
     FaultToleranceCommandReqOutput,
     FaultToleranceDPExitOutput,
     FaultToleranceRankFaultOutput,
     RouteUpdateAckOutput,
 )
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.common import TypeBasedDispatcher
 
@@ -60,9 +62,12 @@ class FaultToleranceManager:
         self.send_to_scheduler = send_to_scheduler
         self._get_dp_size = get_dp_size
         self.on_scale_down_committed = on_scale_down_committed
+        parallel = get_parallel()
         self.state = FaultToleranceState(
             dp_size=get_dp_size(),
             strategy=get_exec().features.fault_tolerance_on_error_strategy,
+            max_world_size=parallel.max_world_size,
+            attn_replica_size=attn_replica_size(),
         )
         self.event_loop = None
         self.asyncio_tasks: set[asyncio.Task] = set()
@@ -108,6 +113,18 @@ class FaultToleranceManager:
                 body["ft_state"] = "failed"
                 body["ft_error"] = self._ft_error
         return 200, body
+
+    def observe_elastic_scale(self, update: ElasticScaleUpdateReq) -> None:
+        st = self.state
+        active = update.direction == "grow"
+        end = update.slot_offset + update.slot_count
+        for rank in range(update.slot_offset, end):
+            if active and st.expected_dp_mask[rank]:
+                continue
+            st.expected_dp_mask[rank] = active
+            st.runtime_active_dp_mask[rank] = active
+            self._route_dp_mask[rank] = active
+            st.exited_dp_ranks.discard(rank)
 
     def submit(self, request: FaultToleranceApplyRequest) -> tuple[int, dict]:
         st = self.state
@@ -202,6 +219,11 @@ class FaultToleranceManager:
                 target_ranks=targets,
                 timeout_sec=timeout,
                 request_id=request_id,
+                active_global_rank_mask=(
+                    st.expand_dp_mask_to_global_rank_mask(dp_mask)
+                    if scale_down
+                    else None
+                ),
             )
         except TimeoutError:
             return f"{prepare}_timeout"
@@ -250,15 +272,35 @@ class FaultToleranceManager:
         st = self.state
         return self._route_dp_update(
             [
-                expected and dp_rank not in st.exited_dp_ranks
+                expected
+                and dp_rank not in st.exited_dp_ranks
+                and (st.strategy != "continue" or st.runtime_active_dp_mask[dp_rank])
                 for dp_rank, expected in enumerate(st.expected_dp_mask)
             ]
         )
+
+    def observe_active_ranks(
+        self, ranks: ActiveRanksOutput
+    ) -> Optional[ActiveRanksOutput]:
+        st = self.state
+        st.runtime_active_dp_mask = list(ranks.status)
+        # Native rejoin can restore an original slot after FT scale-down commits.
+        for dp_rank, active in enumerate(ranks.status[: self._get_dp_size()]):
+            if active and not st.expected_dp_mask[dp_rank]:
+                st.exited_dp_ranks.discard(dp_rank)
+                st.expected_dp_mask[dp_rank] = True
+        return self._update_route_after_observation()
 
     def observe_dp_exit(
         self, event: FaultToleranceDPExitOutput
     ) -> Optional[ActiveRanksOutput]:
         self.state.exited_dp_ranks.add(event.dp_rank)
+        return self._update_route_after_observation()
+
+    def observe_dp_recovery(self, dp_ranks: List[int]) -> Optional[ActiveRanksOutput]:
+        # An ordinary active mask can predate the exit. Only a completed native
+        # rejoin clears it, and routing still requires the whole DP to be active.
+        self.state.exited_dp_ranks.difference_update(dp_ranks)
         return self._update_route_after_observation()
 
     def handle_command_output(self, output: FaultToleranceCommandReqOutput) -> None:
@@ -326,6 +368,7 @@ class FaultToleranceManager:
         target_ranks: List[int],
         timeout_sec: int,
         request_id: str,
+        active_global_rank_mask: Optional[List[bool]] = None,
     ) -> Optional[str]:
         targets = set(target_ranks)
         pending = PendingFTCommand(
@@ -338,6 +381,9 @@ class FaultToleranceManager:
             request_id=request_id,
             command=command,
             target_ranks=sorted(targets),
+            # This command is consumed by per-scheduler Elastic EP control, so
+            # its active_mask remains a physical scheduler/global-rank mask.
+            active_mask=active_global_rank_mask,
         )
         try:
             await self.send_to_scheduler(req)

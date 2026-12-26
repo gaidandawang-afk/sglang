@@ -8,6 +8,7 @@ from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
     FaultToleranceDPExitOutput,
+    FaultToleranceDPRecoveredOutput,
     GenerateReqInput,
 )
 
@@ -46,6 +47,12 @@ class TokenizerManagerFaultToleranceMixin:
     def update_ft_dp_exit(self, event: FaultToleranceDPExitOutput):
         if self.fault_tolerance is not None:
             self._update_ft_routes(self.fault_tolerance.observe_dp_exit(event))
+
+    def update_ft_dp_recovered(self, event: FaultToleranceDPRecoveredOutput):
+        if self.fault_tolerance is not None:
+            self._update_ft_routes(
+                self.fault_tolerance.observe_dp_recovery(event.dp_ranks)
+            )
 
     def _update_ft_routes(self, active_ranks: Optional[ActiveRanksOutput]):
         if active_ranks is not None:

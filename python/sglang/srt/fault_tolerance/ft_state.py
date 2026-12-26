@@ -4,6 +4,8 @@ import time
 from enum import Enum
 from typing import Any, Dict, List
 
+from sglang.srt.elastic_ep.topology import physical_ep_size_to_dp_size
+
 WATCHDOG_HEARTBEAT_TIMEOUT = 60.0
 
 
@@ -21,9 +23,15 @@ class FaultToleranceState:
         *,
         dp_size: int,
         strategy: str,
+        max_world_size: int,
+        attn_replica_size: int,
     ):
         self.strategy = strategy
-        self.expected_dp_mask = [True] * dp_size
+        self.max_world_size = max_world_size
+        self.global_ranks_per_dp = attn_replica_size
+        max_dp_size = physical_ep_size_to_dp_size(max_world_size, attn_replica_size)
+        self.expected_dp_mask = [rank < dp_size for rank in range(max_dp_size)]
+        self.runtime_active_dp_mask = self.expected_dp_mask.copy()
         self.exited_dp_ranks: set[int] = set()
         self.unhealthy_dp_ranks: set[int] = set()
         self.diagnosing_dp_ranks: set[int] = set()
@@ -34,6 +42,12 @@ class FaultToleranceState:
     def cluster_paused(self) -> bool:
         return bool(self.diagnosing_dp_ranks or self.unhealthy_dp_ranks)
 
+    def expand_dp_mask_to_global_rank_mask(self, dp_mask: List[bool]) -> List[bool]:
+        return [
+            dp_mask[rank // self.global_ranks_per_dp]
+            for rank in range(self.max_world_size)
+        ]
+
     def expected_dp_ranks(self) -> List[int]:
         return [rank for rank, expected in enumerate(self.expected_dp_mask) if expected]
 
@@ -43,7 +57,11 @@ class FaultToleranceState:
         self._watchdog_heartbeats[first_global_rank] = (time.monotonic(), dp_ranks)
 
     def _rank_state(self, rank: int, unreachable: set[int]) -> RankState:
-        if not self.expected_dp_mask[rank] or rank in self.exited_dp_ranks:
+        if (
+            not self.expected_dp_mask[rank]
+            or rank in self.exited_dp_ranks
+            or (self.strategy == "continue" and not self.runtime_active_dp_mask[rank])
+        ):
             return RankState.DEAD
         if rank in self.diagnosing_dp_ranks:
             return RankState.DIAGNOSING

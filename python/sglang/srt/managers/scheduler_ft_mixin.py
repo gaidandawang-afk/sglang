@@ -5,6 +5,15 @@ import time
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, Optional
 
+from sglang.srt.elastic_ep.elastic_ep import (
+    ElasticEPStateManager,
+    mask_inactive_ep_peers,
+    rebalance_after_rank_fault,
+)
+from sglang.srt.elastic_ep.topology import (
+    attn_replica_size,
+    physical_ep_rank_to_dp_rank,
+)
 from sglang.srt.fault_tolerance.constants import (
     FT_OPERATION_PAUSE,
     FT_OPERATION_RETRY,
@@ -35,7 +44,9 @@ class FaultTolerancePause(Exception):
 
 
 def _ft_dp_rank() -> int:
-    return get_parallel().dp_rank
+    return physical_ep_rank_to_dp_rank(
+        get_parallel().launch_world_rank, attn_replica_size()
+    )
 
 
 class SchedulerFaultToleranceMixin:
@@ -98,9 +109,18 @@ class SchedulerFaultToleranceMixin:
             time.monotonic() + get_exec().features.fault_tolerance_pause_timeout
         )
 
+        mask = None
+        if (
+            not active
+            and get_exec().moe.moe_a2a_backend == "mooncake"
+            and get_exec().moe.elastic_ep_backend == "mooncake"
+        ):
+            state = ElasticEPStateManager.instance()
+            active_ranks = state.active_ranks[: state.effective_ep_size]
+            mask = (~active_ranks.bool()).int().tolist()
         send(
             FaultToleranceRankFaultOutput(
-                rank=rank, message=type(exc).__name__
+                rank=rank, message=type(exc).__name__, mask=mask
             )
         )
 
@@ -184,6 +204,7 @@ class SchedulerFaultToleranceMixin:
             if is_leader
             else None
         )
+        model_runner = self.tp_worker.model_runner
         if recv_req.command in (
             FT_OPERATION_RETRY_PREPARE,
             FT_OPERATION_SCALE_DOWN_PREPARE,
@@ -192,9 +213,12 @@ class SchedulerFaultToleranceMixin:
                 if ack is not None:
                     ack.error = f"{recv_req.command}_requires_paused"
                 return ack
+            if recv_req.command == FT_OPERATION_SCALE_DOWN_PREPARE:
+                assert recv_req.active_mask is not None
             try:
                 if recv_req.command == FT_OPERATION_RETRY_PREPARE:
                     self._ft_discard_steps()
+                model_runner.update_fault_tolerance_active_ranks(recv_req.active_mask)
             except RuntimeError as exc:
                 logger.exception("FT %s failed", recv_req.command)
                 if ack is not None:
@@ -204,6 +228,8 @@ class SchedulerFaultToleranceMixin:
         if recv_req.command == FT_OPERATION_SCALE_DOWN:
             if not self.pause_state.paused:
                 return None
+            rebalance_after_rank_fault(eplb_manager=model_runner.eplb_manager)
+            mask_inactive_ep_peers()
             if self._ft_pause_deadline is not None:
                 self._ft_discard_steps()
         elif recv_req.command != FT_OPERATION_RETRY:
