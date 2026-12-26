@@ -1105,6 +1105,10 @@ def handle_fault_tolerance(server_args: Any):
         "Fault tolerance does not support disaggregation."
     )
     assert cfg.fault_tolerance_on_error_strategy in ("pause", "continue")
+    if cfg.fault_tolerance_on_error_strategy == "continue":
+        assert cfg.elastic_ep_initial_size is None, (
+            "FT continue requires a fixed EP size. Use pause for Elastic EP scaling."
+        )
     assert cfg.fault_tolerance_timeout > 0 and cfg.fault_tolerance_pause_timeout > 0
 
     assert cfg.elastic_ep_backend is not None, (

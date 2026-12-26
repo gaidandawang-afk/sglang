@@ -26,7 +26,6 @@ from typing import Callable, List, Optional, Union
 
 import torch
 import torch.distributed as dist
-
 from sglang.srt.beam_search.trie_output_head import configure_model_trie_output_heads
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import (
@@ -58,13 +57,14 @@ from sglang.srt.elastic_ep.elastic_ep import (
     clear_expert_map_inbox,
     clear_recover_cohort,
     cohort_vote_via_store,
+    detect_rank_change,
     get_healthy_expert_location_src_rank,
     get_scale_cohort,
     join_faulted_rank_process_groups,
     join_process_groups,
     join_scale_process_group,
-    maybe_rebalance_after_rank_fault,
     mooncake_world_settle_probe,
+    rebalance_after_rank_fault,
     register_recover_cohort,
     register_scale_cohort,
     reset_barriers_after_failure,
@@ -89,6 +89,7 @@ from sglang.srt.elastic_ep.scale_down_finalizer import (
 )
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
+    physical_ep_rank_to_dp_rank,
     physical_ep_size_to_dp_size,
 )
 from sglang.srt.environ import envs
@@ -110,6 +111,7 @@ from sglang.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
@@ -3107,9 +3109,36 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
-        if maybe_rebalance_after_rank_fault(eplb_manager=self.eplb_manager):
+        if not detect_rank_change():
+            return output
+
+        state = ElasticEPStateManager.instance()
+        if (
+            is_fault_tolerance_enabled()
+            and get_exec().features.fault_tolerance_on_error_strategy == "pause"
+            and bool(
+                (state.last_active_ranks.bool() & ~state.active_ranks.bool()).any()
+            )
+        ):
+            raise RuntimeError("Elastic EP membership loss detected before EPLB")
+        if rebalance_after_rank_fault(eplb_manager=self.eplb_manager):
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
         return output
+
+    def update_fault_tolerance_active_ranks(
+        self, active_mask: Optional[list[bool]]
+    ) -> None:
+        """Restore the last rank mask or write the candidate for FT scale-down."""
+        state = ElasticEPStateManager.instance()
+        active_ranks = state.last_active_ranks
+        if active_mask is not None:
+            active_ranks = torch.as_tensor(
+                active_mask,
+                dtype=state.active_ranks.dtype,
+                device=state.active_ranks.device,
+            )
+        state.active_ranks.copy_(active_ranks)
+        state.active_ranks_cpu.copy_(active_ranks.detach().cpu())
 
     def update_model_fields(
         self,
@@ -3136,14 +3165,27 @@ class ModelRunner:
         if self.eplb_manager is not None:
             self.eplb_manager.reset_generator()
         # Collective, not _lowest_survivor: the rejoining rank elects over WORLD too.
-        self._broadcast_expert_location(
-            get_healthy_expert_location_src_rank(
-                invoked_in_elastic_ep_rejoin_path=False
-            )
+        src_rank = get_healthy_expert_location_src_rank(
+            invoked_in_elastic_ep_rejoin_path=False
         )
+        self._broadcast_expert_location(src_rank)
         self._reinit_expert_distribution_recorder()
         ElasticEPStateManager.instance().reset()
         reset_barriers_after_failure()
+        if (
+            is_fault_tolerance_enabled()
+            and get_exec().features.fault_tolerance_on_error_strategy == "continue"
+            and self._elastic_global_rank() == src_rank
+        ):
+            from sglang.srt.managers.io_struct import FaultToleranceDPRecoveredOutput
+
+            # Publish once from the elected survivor, after the native rejoin.
+            width = attn_replica_size()
+            self._pending_elastic_scale_update = FaultToleranceDPRecoveredOutput(
+                dp_ranks=sorted(
+                    {physical_ep_rank_to_dp_rank(r, width) for r in ranks_to_recover}
+                )
+            )
         # Every survivor, verbatim: test_elastic_recover.py counts one per survivor.
         logger.info("[Elastic EP] recover ranks %s done", ranks_to_recover)
 

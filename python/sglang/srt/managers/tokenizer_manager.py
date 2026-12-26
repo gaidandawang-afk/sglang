@@ -134,6 +134,7 @@ from sglang.srt.managers.io_struct import (
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
     FaultToleranceDPExitOutput,
+    FaultToleranceDPRecoveredOutput,
     FaultToleranceWatchdogHeartbeatOutput,
     FreezeGCReq,
     GenerateReqInput,
@@ -1392,6 +1393,7 @@ class TokenizerManager(
                 (ConfigureLoggingReq, lambda x: None),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (FaultToleranceDPExitOutput, self.update_ft_dp_exit),
+                (FaultToleranceDPRecoveredOutput, self.update_ft_dp_recovered),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
             ]
@@ -5997,7 +5999,10 @@ class TokenizerManager(
         state.event.set()
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
-        self._dispatch_to_scheduler(ranks)
+        if self.fault_tolerance is not None:
+            self._update_ft_routes(self.fault_tolerance.observe_active_ranks(ranks))
+        else:
+            self._dispatch_to_scheduler(ranks)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -6037,6 +6042,8 @@ class TokenizerManager(
             self._open_elastic_shrink_gate()
             return
 
+        if self.fault_tolerance is not None:
+            self.fault_tolerance.observe_elastic_scale(msg)
         self._dispatch_to_scheduler(msg)
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size

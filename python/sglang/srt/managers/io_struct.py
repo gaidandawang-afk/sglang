@@ -2385,6 +2385,7 @@ class FaultToleranceCommandReqInput(BaseReq, kw_only=True):
         "pause", "retry_prepare", "retry", "scale_down", "scale_down_prepare"
     ]
     target_ranks: List[int]
+    active_mask: Optional[List[bool]] = None
 
 
 class FaultToleranceCommandReqOutput(BaseReq, kw_only=True):
@@ -2830,6 +2831,10 @@ class FaultToleranceDPExitOutput(BaseReq, kw_only=True):
 
 class FaultToleranceWatchdogHeartbeatOutput(BaseReq, kw_only=True):
     first_global_rank: int
+    dp_ranks: List[int]
+
+
+class FaultToleranceDPRecoveredOutput(BaseReq, kw_only=True):
     dp_ranks: List[int]
 
 
