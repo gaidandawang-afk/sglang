@@ -53,13 +53,18 @@ class PendingFTCommand:
 
 class FaultToleranceManager:
     def __init__(
-        self, *, send_to_scheduler, on_scale_down_committed: Callable[[], None]
+        self,
+        *,
+        send_to_scheduler,
+        get_dp_size: Callable[[], int],
+        on_scale_down_committed: Callable[[], None],
     ):
         self.send_to_scheduler = send_to_scheduler
+        self._get_dp_size = get_dp_size
         self.on_scale_down_committed = on_scale_down_committed
         parallel = get_parallel()
         self.state = FaultToleranceState(
-            dp_size=parallel.num_dp_ranks,
+            dp_size=get_dp_size(),
             strategy=get_exec().features.fault_tolerance_on_error_strategy,
             max_world_size=parallel.max_world_size,
             attn_replica_size=attn_replica_size(),
@@ -99,7 +104,7 @@ class FaultToleranceManager:
         )
 
     def status(self) -> tuple[int, dict]:
-        body = self.state.status_response()
+        body = self.state.status_response(self._get_dp_size())
         if self._last_ft_request_id is not None:
             body["last_ft_request_id"] = self._last_ft_request_id
             if self.recovery_in_progress:
@@ -120,8 +125,6 @@ class FaultToleranceManager:
             st.runtime_active_dp_mask[rank] = active
             self._route_dp_mask[rank] = active
             st.exited_dp_ranks.discard(rank)
-        if active:
-            st.dp_size = max(st.dp_size, end)
 
     def submit(self, request: FaultToleranceApplyRequest) -> tuple[int, dict]:
         st = self.state
@@ -132,7 +135,7 @@ class FaultToleranceManager:
         ):
             return 400, {"message": f"{command} requires the FT pause strategy."}
         if command == FT_OPERATION_SCALE_DOWN and any(
-            rank >= st.dp_size for rank in request.params.removed_dp_ranks
+            rank >= self._get_dp_size() for rank in request.params.removed_dp_ranks
         ):
             return 400, {"message": "'removed_dp_ranks' contains a rank out of range."}
         if command == FT_OPERATION_PAUSE:
@@ -242,10 +245,10 @@ class FaultToleranceManager:
             self.on_scale_down_committed()
         return None
 
-    def routed_dp_ranks(self, slot_count: int) -> frozenset[int]:
+    def routed_dp_ranks(self) -> frozenset[int]:
         return frozenset(
             rank
-            for rank, active in enumerate(self._route_dp_mask[:slot_count])
+            for rank, active in enumerate(self._route_dp_mask[: self._get_dp_size()])
             if active
         )
 
@@ -282,7 +285,7 @@ class FaultToleranceManager:
         st = self.state
         st.runtime_active_dp_mask = list(ranks.status)
         # Native rejoin can restore an original slot after FT scale-down commits.
-        for dp_rank, active in enumerate(ranks.status[: st.dp_size]):
+        for dp_rank, active in enumerate(ranks.status[: self._get_dp_size()]):
             if active and not st.expected_dp_mask[dp_rank]:
                 st.exited_dp_ranks.discard(dp_rank)
                 st.expected_dp_mask[dp_rank] = True

@@ -26,7 +26,6 @@ class FaultToleranceState:
         max_world_size: int,
         attn_replica_size: int,
     ):
-        self.dp_size = dp_size
         self.strategy = strategy
         self.max_world_size = max_world_size
         self.global_ranks_per_dp = attn_replica_size
@@ -58,7 +57,11 @@ class FaultToleranceState:
         self._watchdog_heartbeats[first_global_rank] = (time.monotonic(), dp_ranks)
 
     def _rank_state(self, rank: int, unreachable: set[int]) -> RankState:
-        if not self.expected_dp_mask[rank] or rank in self.exited_dp_ranks:
+        if (
+            not self.expected_dp_mask[rank]
+            or rank in self.exited_dp_ranks
+            or (self.strategy == "continue" and not self.runtime_active_dp_mask[rank])
+        ):
             return RankState.DEAD
         if rank in self.diagnosing_dp_ranks:
             return RankState.DIAGNOSING
@@ -68,7 +71,7 @@ class FaultToleranceState:
             return RankState.UNREACHABLE
         return RankState.HEALTHY
 
-    def status_response(self) -> Dict[str, Any]:
+    def status_response(self, dp_size: int) -> Dict[str, Any]:
         now = time.monotonic()
         unreachable = {
             rank
@@ -77,7 +80,7 @@ class FaultToleranceState:
             for rank in ranks
         }
         engines = []
-        for rank in range(self.dp_size):
+        for rank in range(dp_size):
             status = self._rank_state(rank, unreachable)
             entry = {"id": rank, "status": status.value}
             if status == RankState.UNHEALTHY:
@@ -85,7 +88,7 @@ class FaultToleranceState:
             engines.append(entry)
         return {
             "schema_version": 1,
-            "total_engines": self.dp_size,
+            "total_engines": dp_size,
             "engines": engines,
         }
 

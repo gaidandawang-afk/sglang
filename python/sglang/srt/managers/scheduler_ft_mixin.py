@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
+    mask_inactive_ep_peers,
     rebalance_after_rank_fault,
 )
 from sglang.srt.elastic_ep.topology import (
@@ -20,11 +21,9 @@ from sglang.srt.fault_tolerance.constants import (
     FT_OPERATION_SCALE_DOWN,
     FT_OPERATION_SCALE_DOWN_PREPARE,
 )
-from sglang.srt.fault_tolerance.pause import FaultTolerancePause
 from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.managers.io_struct import (
     AbortReq,
-    ElasticScaleUpdateReq,
     FaultToleranceCommandReqInput,
     FaultToleranceCommandReqOutput,
     FaultToleranceRankFaultOutput,
@@ -38,6 +37,10 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
+
+
+class FaultTolerancePause(Exception):
+    """Interrupt scheduling before launching the next forward."""
 
 
 def _ft_dp_rank() -> int:
@@ -222,30 +225,19 @@ class SchedulerFaultToleranceMixin:
                     ack.error = f"{recv_req.command}_failed: {exc}"
             return ack
 
-        if recv_req.command == FT_OPERATION_RETRY:
-            new_ep_size = None
-        elif recv_req.command == FT_OPERATION_SCALE_DOWN:
+        if recv_req.command == FT_OPERATION_SCALE_DOWN:
             if not self.pause_state.paused:
                 return None
             rebalance_after_rank_fault(eplb_manager=model_runner.eplb_manager)
-            new_ep_size = model_runner.shrink_elastic_ep_after_rank_loss()
+            mask_inactive_ep_peers()
             if self._ft_pause_deadline is not None:
                 self._ft_discard_steps()
-        else:
+        elif recv_req.command != FT_OPERATION_RETRY:
             logger.warning("FT unknown command: %s", recv_req.command)
             return None
 
-        if new_ep_size is not None:
-            model_runner.maybe_recapture_elastic_graphs()
         self.pause_state.resume()
         self._ft_pause_deadline = None
-
-        if is_leader and new_ep_size is not None and rank == min(recv_req.target_ranks):
-            self.ipc_channels.send_to_tokenizer.send_output(
-                ElasticScaleUpdateReq(
-                    success=True, effective_ep_size=new_ep_size, direction="shrink"
-                )
-            )
         return ack
 
     def _check_ft_pause_deadline(self: Scheduler) -> None:

@@ -72,8 +72,9 @@ import torch
 import torch.distributed
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner import ModelRunner
     from torch.cuda import Stream as CudaStream
+
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 try:
     from sglang.kernels.ops.mamba.triton_ops import (
@@ -2602,8 +2603,8 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
-            self._check_ft_pause_deadline()
             if self.pause_state.paused:
+                self._check_ft_pause_deadline()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2647,8 +2648,8 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
-            self._check_ft_pause_deadline()
             if self.pause_state.paused:
+                self._check_ft_pause_deadline()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 

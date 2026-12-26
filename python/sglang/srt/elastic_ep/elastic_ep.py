@@ -232,7 +232,7 @@ class ElasticEPStateManager:
             if (
                 is_fault_tolerance_enabled()
                 and get_exec().features.fault_tolerance_on_error_strategy == "pause"
-                and (buffer_cls := _get_elastic_buffer_cls()) is not None
+                and (buffer_cls := _get_retire_buffer_cls()) is not None
             ):
                 cls._poll_faults = partial(poll_ft_rank_faults, inst, buffer_cls)
 
@@ -962,7 +962,7 @@ def retire_barrier_consume(state: _BarrierHandle) -> None:
         state.consume()
 
 
-def _get_elastic_buffer_cls():
+def _get_retire_buffer_cls():
     backend = get_exec().moe.moe_a2a_backend
     if backend == "nixl":
         from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
@@ -976,11 +976,20 @@ def _get_elastic_buffer_cls():
     return None
 
 
+def mask_inactive_ep_peers() -> None:
+    """Skip failed peers in the existing dispatch buffer without retiring EP slots."""
+    buffer_cls = _get_retire_buffer_cls()
+    if buffer_cls is not None and (state := buffer_cls._state()).buffer is not None:
+        buffer_cls._mask_unwired(
+            state, list(ElasticEPStateManager.get_inactive_ranks())
+        )
+
+
 def _pre_a2a_retire(retiree_global_ranks: List[int]) -> None:
     """Disconnect survivor peers before retiring the old cohort."""
     if not torch.distributed.is_initialized():
         return
-    buffer = _get_elastic_buffer_cls()
+    buffer = _get_retire_buffer_cls()
     if buffer is not None and buffer._state().buffer is not None:
         buffer.on_retire(retiree_global_ranks)
 
@@ -988,7 +997,7 @@ def _pre_a2a_retire(retiree_global_ranks: List[int]) -> None:
 def a2a_retire_barrier_post() -> _BarrierHandle:
     """The a2a retire barrier; same handle contract as ``retire_barrier_post``."""
     # Keyed off the backend, not the lazily built buffer: skipping must be cohort-wide.
-    if not torch.distributed.is_initialized() or _get_elastic_buffer_cls() is None:
+    if not torch.distributed.is_initialized() or _get_retire_buffer_cls() is None:
         return BARRIER_SKIP
     return _post_retire_barrier("nixl")
 

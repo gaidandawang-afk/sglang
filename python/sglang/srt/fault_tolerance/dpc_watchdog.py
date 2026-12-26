@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
 from multiprocessing import Process
 from multiprocessing.connection import wait
+from typing import Iterator
 
 import zmq
+
 from sglang.srt.managers.io_struct import (
     FaultToleranceDPExitOutput,
     FaultToleranceWatchdogHeartbeatOutput,
@@ -51,27 +54,35 @@ class DPCFaultToleranceWatchdog:
     def start(self) -> None:
         self._thread.start()
 
+    @contextmanager
+    def _heartbeat_sender(self) -> Iterator[zmq.Socket]:
+        # Heartbeats are best effort and must not queue behind exit reports.
+        with self._context.socket(zmq.PUSH) as sender:
+            sender.setsockopt(zmq.LINGER, 0)
+            sender.setsockopt(zmq.SNDHWM, 1)
+            sender.setsockopt(zmq.IMMEDIATE, 1)
+            if is_zmq_endpoint_ipv6(self._tokenizer_endpoint):
+                sender.setsockopt(zmq.IPV6, 1)
+            zmq_connect(sender, self._tokenizer_endpoint)
+            yield sender
+
+    def _send_heartbeat(self, sender: zmq.Socket) -> None:
+        try:
+            sock_send(sender, self._heartbeat, flags=zmq.NOBLOCK)
+        except zmq.Again:
+            pass
+
     def _monitor_loop(self) -> None:
         with (
             get_zmq_socket(
                 self._context, zmq.PUSH, self._tokenizer_endpoint, False
             ) as sender,
-            self._context.socket(zmq.PUSH) as heartbeat_sender,
+            self._heartbeat_sender() as heartbeat_sender,
         ):
-            # Heartbeats are best effort and must not queue behind exit reports.
-            heartbeat_sender.setsockopt(zmq.LINGER, 0)
-            heartbeat_sender.setsockopt(zmq.SNDHWM, 1)
-            heartbeat_sender.setsockopt(zmq.IMMEDIATE, 1)
-            if is_zmq_endpoint_ipv6(self._tokenizer_endpoint):
-                heartbeat_sender.setsockopt(zmq.IPV6, 1)
-            zmq_connect(heartbeat_sender, self._tokenizer_endpoint)
             while self._pending:
                 ready = wait(self._pending, timeout=FT_WATCHDOG_POLL_INTERVAL)
                 if not ready:
-                    try:
-                        sock_send(heartbeat_sender, self._heartbeat, flags=zmq.NOBLOCK)
-                    except zmq.Again:
-                        pass
+                    self._send_heartbeat(heartbeat_sender)
                 for sentinel in ready:
                     proc, dp_rank = self._pending.pop(sentinel)
                     logger.warning(
